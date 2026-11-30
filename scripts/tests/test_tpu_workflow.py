@@ -133,6 +133,18 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(f['cg_lambda_batch_denominator'], 0)
             self.assertFalse(f['condition_log'])
 
+    def test_shared_150m_warmup_offset(self):
+        for preset in experiment.choices():
+            flags = experiment.resolve(preset, [])['flags']
+            self.assertEqual((flags['log_step_offset'], flags['log_token_offset']), (0, 150011904))
+        for override in ('--load_checkpoint=', '--load_checkpoint=trainstate::other',
+                         '--llama.base_model=45M', '--wandb_project=other',
+                         '--load_dataset_state=parent.pkl', '--cg_resume_state=bundle'):
+            flags = experiment.resolve('gn_adam', [override])['flags']
+            self.assertNotIn('log_token_offset', flags)
+        flags = experiment.resolve('adam', ['--log_step_offset=0', '--log_token_offset=0'])['flags']
+        self.assertEqual(flags['log_token_offset'], '0')
+
     def test_flags_exist_in_current_branch_source_without_imports(self):
         def tree(path):
             return ast.parse((experiment.ROOT / path).read_text())
