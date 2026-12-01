@@ -6,6 +6,8 @@
   "tokenizer": "google-t5/t5-base",
   "train_dataset_batch_size": 720,
   "load_checkpoint": "trainstate_params::gs://gfn-soo/checkpoints/warmup_150m/1_0/streaming_train_state",
+  "log_step_offset": 0,
+  "log_token_offset": 150011904,
   "load_dataset_state": "",
   "load_llama_config": "",
   "update_llama_config": "",
