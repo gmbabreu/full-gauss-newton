@@ -49,11 +49,14 @@ def resolve(preset, overrides):
         if explicit['train_dataset_batch_size'] != explicit[BATCH]:
             raise ValueError('Conflicting explicit training batch sizes')
     flags.update(explicit)
-    if (flags['wandb_project'] == 'gfn-soo' and flags['llama.base_model'] == '150M'
-            and flags['load_checkpoint'] == WARMUP_150M and not flags.get('cg_resume_state')
-            and not flags.get('load_dataset_state')
-            and 'log_token_offset' not in flags and 'log_step_offset' not in flags):
-        flags.update(log_step_offset=0, log_token_offset=WARMUP_150M_TOKENS)
+    uses_shared_warmup = (
+        flags['llama.base_model'] == '150M' and flags['load_checkpoint'] == WARMUP_150M
+        and not flags.get('cg_resume_state') and not flags.get('load_dataset_state')
+    )
+    if not uses_shared_warmup:
+        for key in ('log_step_offset', 'log_token_offset'):
+            if key not in explicit and key not in spec['flags']:
+                flags.pop(key, None)
     batch = explicit.get('train_dataset_batch_size', explicit.get(BATCH,
                          flags['train_dataset_batch_size']))
     flags['train_dataset_batch_size'] = batch
