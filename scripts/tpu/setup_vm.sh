@@ -46,6 +46,8 @@ command -v gcloud
   printf 'export WANDB_PROJECT=gfn-soo\n'
   printf 'export WANDB_ENTITY=ga2740-new-york-university\n'
   printf 'WANDB_API_KEY=$(gcloud secrets versions access latest --project=fast-second-order --secret=%q) || return 1\n' "$GFN_WANDB_SECRET"
+  printf '%s\n' 'WANDB_API_KEY="${WANDB_API_KEY#"${WANDB_API_KEY%%[![:space:]]*}"}"'
+  printf '%s\n' 'WANDB_API_KEY="${WANDB_API_KEY%"${WANDB_API_KEY##*[![:space:]]}"}"'
   printf 'export WANDB_API_KEY\n'
 } > /etc/profile.d/gfn_env.sh
 chmod 644 /etc/profile.d/gfn_env.sh
