@@ -13,7 +13,7 @@ case "${1:-}" in
     target=1
     preset=gn_adam
     batch=256
-    name=g23_GNAdam
+    name=g123_GNAdam
     args=(--inner_loop_iter=60 --inner_loop_lr=0.0003 --end_lr=0.00003
           --lr_sched=global_cosine --n_micro=1 --cg_n_micro=1
           --inner_loop_wd=0 --optimizer_wd=0.001)
@@ -22,7 +22,7 @@ case "${1:-}" in
     target=3
     preset=adam
     batch=128
-    name=a12_Adam
+    name=a112_AdamW
     args=(--optimizer.adamw_optimizer.lr=0.015 --optimizer.adamw_optimizer.init_lr=0.0015
           --optimizer.adamw_optimizer.end_lr=0.0015
           --optimizer.adamw_optimizer.weight_decay=0.01)
