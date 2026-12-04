@@ -15,7 +15,7 @@ case "${1:-}" in
     batch=256
     name=g23_GNAdam
     args=(--inner_loop_iter=60 --inner_loop_lr=0.0003 --end_lr=0.00003
-          --schedule_steps=5728 --lr_sched=global_cosine --n_micro=1 --cg_n_micro=1
+          --lr_sched=global_cosine --n_micro=1 --cg_n_micro=1
           --inner_loop_wd=0 --optimizer_wd=0.001)
     ;;
   adam)
@@ -24,7 +24,7 @@ case "${1:-}" in
     batch=128
     name=a12_Adam
     args=(--optimizer.adamw_optimizer.lr=0.015 --optimizer.adamw_optimizer.init_lr=0.0015
-          --optimizer.adamw_optimizer.end_lr=0.0015 --optimizer.adamw_optimizer.lr_decay_steps=11456
+          --optimizer.adamw_optimizer.end_lr=0.0015
           --optimizer.adamw_optimizer.weight_decay=0.01)
     ;;
   *) echo "Usage: bash scripts/epoch_45m.sh {gn|adam} [preview|run]" >&2; exit 2 ;;
@@ -32,12 +32,19 @@ esac
 
 checkpoint=gs://gfn-soo/checkpoints/script_runs/gn45_stage1/20261126T204955Z-92b6d6b7c1a8433a89f367b7e276e814/streaming_train_state
 batches=$((849346560 / (batch * 1024)))
+total_steps=$((10 * batches))
+# Decay through the entire run, including repeated passes.
+if [[ "$preset" == gn_adam ]]; then
+  args+=(--schedule_steps="$total_steps")
+else
+  args+=(--optimizer.adamw_optimizer.lr_decay_steps="$total_steps")
+fi
 cadence=$((8388608 / (batch * 1024)))
 exec bash scripts/tpu.sh "$target" run "$preset" "${action[@]}" "${args[@]}" \
   --llama.base_model=45M --llama.max_position_embeddings=1024 --dtype=fp32 \
   --load_checkpoint="trainstate_params::${checkpoint}" --log_token_offset=50331648 --log_step_offset=0 \
   --train_dataset_batch_size="$batch" --train_dataset.huggingface_dataset.repeat_first_n_batches="$batches" \
-  --total_steps="$((10 * batches))" --seed=42 --log_freq="$cadence" --eval_freq="$cadence" \
+  --total_steps="$total_steps" --seed=42 --log_freq="$cadence" --eval_freq="$cadence" \
   --log_initial_eval=True --wandb_project=gfn-small-models \
   --output_dir=gs://gfn-soo/checkpoints/script_runs/gn45_stage1 \
   --notes="45M_${name}_B${batch}_epoch10_seed42"
