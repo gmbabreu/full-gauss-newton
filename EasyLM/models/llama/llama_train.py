@@ -198,7 +198,7 @@ def main(argv):
         FLAGS.load_dataset_state = load_from_gcs(FLAGS.load_dataset_state, os.path.join(FLAGS.tmp_dir, 'dataset_state.pkl')) 
 
     tokenizer = AutoTokenizer.from_pretrained(FLAGS.tokenizer)
-    dataset = DatasetFactory.load_dataset(FLAGS.train_dataset, tokenizer)
+    dataset = DatasetFactory.load_dataset(FLAGS.train_dataset, tokenizer, allow_replay=True)
     if FLAGS.load_dataset_state:
         dataset_state = mlxu.load_pickle(FLAGS.load_dataset_state)
         if dataset_state is None:
