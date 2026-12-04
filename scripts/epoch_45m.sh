@@ -51,7 +51,7 @@ else
   args+=(--optimizer.adamw_optimizer.lr_decay_steps="$total_steps")
 fi
 cadence=$((8388608 / (batch * 1024)))
-exec bash scripts/tpu.sh "$target" run "$preset" "${action[@]}" "${args[@]}" \
+exec bash scripts/tpu.sh "${GFN_EPOCH_TARGET:-$target}" run "$preset" "${action[@]}" "${args[@]}" \
   --llama.base_model=45M --llama.max_position_embeddings=1024 --dtype=fp32 \
   --load_checkpoint="trainstate_params::${checkpoint}" --log_token_offset="$warmup_tokens" --log_step_offset=0 \
   --train_dataset_batch_size="$batch" --train_dataset.huggingface_dataset.repeat_first_n_batches="$batches" \
