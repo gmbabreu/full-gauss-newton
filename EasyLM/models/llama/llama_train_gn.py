@@ -510,6 +510,23 @@ def validate_ls_reuse(config):
                          'GN-Adam, nonadaptive solve, one LS batch and no checkpoints')
 
 
+def replay_linesearch_iterator(flags, tokenizer):
+    """Use a second, uninterrupted shuffle only for fixed-prefix Adam-GN."""
+    if not flags.train_dataset.huggingface_dataset.repeat_first_n_batches:
+        return None
+    if (flags.optimizer_type != 'adamw' or not flags.gauss_newton
+            or not flags.single_batch_inner or flags.adaptive_inner_loop
+            or flags.train_batch_growth_interval or flags.start_tokens
+            or flags.load_dataset_state or flags.cg_resume_state
+            or flags.ls_reuse_lag or not flags.linesearch or flags.ls_eval_batches <= 0
+            or not flags.train_dataset.huggingface_dataset.shuffle_data):
+        raise ValueError('GN replay requires fresh fixed-batch Adam-GN with a separate shuffled line-search stream')
+    config = copy.deepcopy(flags.train_dataset)
+    config.huggingface_dataset.repeat_first_n_batches = 0
+    config.huggingface_dataset.shuffle_seed += 1
+    return iter(DatasetFactory.load_dataset(config, tokenizer))
+
+
 def reused_ls_batch(history, current):
     """Select before eviction: current at t=0, previous until full, then lagged.
 
@@ -705,7 +722,8 @@ def main(argv):
         )
 
     tokenizer = AutoTokenizer.from_pretrained(FLAGS.tokenizer)
-    dataset = DatasetFactory.load_dataset(FLAGS.train_dataset, tokenizer)
+    dataset = DatasetFactory.load_dataset(FLAGS.train_dataset, tokenizer, allow_replay=True)
+    replay_ls = replay_linesearch_iterator(FLAGS, tokenizer)
     if FLAGS.load_dataset_state or FLAGS.cg_resume_state:
         dataset_state = cg_dataset if cg_metadata is not None else mlxu.load_pickle(FLAGS.load_dataset_state)
         if dataset_state is None:
@@ -1856,6 +1874,8 @@ def main(argv):
             saved_state=(cg_metadata or {}).get('training_progress'),
             branch=cg_metadata is None and init_checkpoint_path.startswith('trainstate_params::'),
         )
+        if replay_ls is not None:
+            progress.dataset_total_tokens = 0
         flags_config_dict['training_progress'] = progress.state_dict()
 
         if FLAGS.wandb_run_id:
@@ -1942,11 +1962,14 @@ def main(argv):
                     batch, metadata = next(dataset)
                 finally:
                     dataset_object.config.batch_size = previous_batch_size
+            elif replay_ls is not None and role == 'linesearch':
+                batch, metadata = next(replay_ls)
             else:
                 batch, metadata = next(dataset)
             if role == 'solve':
                 actual_solve_batch_size = int(batch['input_tokens'].shape[0])
-            progress.charge(role, batch, metadata)
+            # Independent cursors count only their own stream. Charge each fetch once.
+            progress.charge(role, batch, metadata if replay_ls is None else None)
             return batch, metadata
 
         diagnostics = ConditionDiagnostics(
@@ -2625,6 +2648,9 @@ def main(argv):
                 finally:
                     condition_batch = None
             timing.stop_train_interval(completed_update=True)
+            if replay_ls is not None:
+                defer_wandb({key: single_dataset_metrics_[key] for key in (
+                    'replay_completed_epochs', 'replay_next_batch_index', 'unique_solve_tokens')})
             defer_wandb({'train_batch_size': actual_solve_batch_size}, step=step)
             if FLAGS.optimizer_type == 'cg':
                 n_actual, groups = microbatch_groups(
