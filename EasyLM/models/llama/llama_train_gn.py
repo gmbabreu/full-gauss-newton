@@ -109,6 +109,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
 
     optimizer_type='adamw',
     inner_sgd_momentum=0.0,
+    inner_sgd_nesterov=False,
     inner_b1=0.9,
     inner_b2=0.999,
     inner_clip_gradient=0.0,
@@ -953,7 +954,7 @@ def main(argv):
             optimizer = optax.sgd(
                 learning_rate=lr_sched,
                 momentum=FLAGS.inner_sgd_momentum,
-                nesterov=False,
+                nesterov=FLAGS.inner_sgd_nesterov,
             )
         elif optimizer_type == 'cg':
             # CG doesn't use an optax optimizer at all -- inert placeholder
@@ -1632,7 +1633,7 @@ def main(argv):
             commit = None
         solver_keys = (
             'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_loop_wd', 'inner_sgd_momentum', 'inner_b1', 'inner_b2',
+            'inner_loop_wd', 'inner_sgd_momentum', 'inner_sgd_nesterov', 'inner_b1', 'inner_b2',
             'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
             'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
             'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
