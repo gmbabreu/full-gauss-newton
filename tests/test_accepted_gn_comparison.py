@@ -50,9 +50,9 @@ class State:
 class AcceptedGNComparisonTest(unittest.TestCase):
     def run_update(self, solver='cg', *, enabled=True, step=0, fixed=0.,
                    linesearch=True, armijo=False, restricted=None, export=False,
-                   exported=False):
+                   exported=False, retry_candidate=None):
         flags = SimpleNamespace(
-            export_update_geometry=export,
+            ls_reuse_lag=0, inner_sgd_retry=retry_candidate is not None, export_update_geometry=export,
             optimizer_type=solver, log_gn_quadratic=enabled, log_freq=2,
             normalize_step=False, outer_momentum_beta=0., outer_weight_decay=0.,
             single_batch_inner=True, inner_loop_iter=1, inner_loop_wd=0.,
@@ -109,7 +109,16 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return (candidate, m + 1, v + 2, x + 3, count + 1,
                     jax.random.split(rng)[0], quadratic(base, candidate, rng, batch))
 
+        def retry_solver(state, base, rng, batch, wd, last):
+            self.assertEqual(float(state.params), 1.)
+            self.assertEqual(state.opt_state, 0)
+            np.testing.assert_array_equal(rng, initial_rng)
+            self.assertIs(batch, ns['batch'])
+            return state.replace(params=jnp.array(retry_candidate), opt_state=7), jax.random.split(rng)[0], {}
+
         def gn_solver(state, base, rng, batch, wd, last):
+            if flags.inner_sgd_retry:
+                return state.replace(params=jnp.array(jnp.nan), opt_state=9), jax.random.split(rng)[0], {}
             return state.replace(params=candidate, opt_state=9), jax.random.split(rng)[0], {}
 
         def pull(kind):
@@ -117,7 +126,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return ls[(len(pulls) - 1) % len(ls)], {}
 
         # Use the actual source's local helpers and scheduling gates.
-        ns.update(microbatched_loss_fn=counted_loss,
+        ns.update(np=np, sharded_retry_step=retry_solver, microbatched_loss_fn=counted_loss,
                   geometry_exported=exported,
                   geometry_captures=captures,
                   capture_update_geometry=lambda *args: captures.append(args),
@@ -149,9 +158,28 @@ class AcceptedGNComparisonTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             execute(main.body[gate_index:gate_index + 2] + [schedule], ns)
-            execute([function('run_linesearch'), function('pull_ls_batches_and_baseline')], ns)
+            execute([function('run_linesearch')], ns)
+            # The production helper closes over the host's reuse counter.
+            factory = ast.parse('def make_pull():\n    ls_reused_tokens = 0\n    return pull_ls_batches_and_baseline').body[0]
+            factory.body.insert(1, function('pull_ls_batches_and_baseline'))
+            execute([factory], ns)
+            ns['pull_ls_batches_and_baseline'] = ns['make_pull']()
             execute(branch.body if solver == 'cg' else branch.orelse[0].orelse, ns, loop=True)
         return ns, evaluations, pulls, records, caught, loss, solve
+
+    def test_retry_and_rollback(self):
+        for proposal, accepted in ((0.5, True), (jnp.nan, False)):
+            with self.subTest(proposal=proposal):
+                ns, _, pulls, _, _, _, _ = self.run_update('sgd', armijo=True, retry_candidate=proposal)
+                self.assertEqual(pulls, ['linesearch', 'linesearch'])
+                self.assertEqual(ns['metrics']['inner_retried'], 1)
+                self.assertEqual(ns['metrics']['outer_step_rejected'], int(not accepted))
+                state = ns['train_state']
+                self.assertEqual(state.opt_state, 7 if accepted else 0)
+                self.assertEqual(float(state.warmstart_params), proposal if accepted else 1.)
+                if not accepted:
+                    self.assertEqual(float(state.params), 1.)
+                    self.assertEqual(ns['metrics']['gn_quad/accepted_predicted_improvement'], 0.)
 
     def test_accepted_scale_and_actual_losses_reuse_candidate(self):
         for solver in ('cg', 'adamw'):

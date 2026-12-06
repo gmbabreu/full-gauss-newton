@@ -110,6 +110,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     optimizer_type='adamw',
     inner_sgd_momentum=0.0,
     inner_sgd_nesterov=False,
+    inner_sgd_retry=False,
     inner_b1=0.9,
     inner_b2=0.999,
     inner_clip_gradient=0.0,
@@ -312,7 +313,7 @@ def accepted_gn_comparison(metrics, base_params, updated_params, solve_batch,
     accepted_loss, _ = microbatched_loss_fn(
         updated_params, solve_batch, solve_rng, n_micro)
                                
-    predicted_improvement = -alpha * (a + 0.5 * alpha * b)
+    predicted_improvement = 0.0 if alpha == 0 else -alpha * (a + 0.5 * alpha * b)
     actual_improvement = base_loss - accepted_loss
 
     # A ratio is meaningful only for a finite, appreciable predicted decrease.
@@ -530,6 +531,14 @@ def main(argv):
     FLAGS.n_micro = FLAGS.n_micro or FLAGS.cg_n_micro
     # Retain the effective legacy field for existing resume/export schemas.
     FLAGS.cg_n_micro = FLAGS.n_micro
+    if FLAGS.inner_sgd_retry and not (
+        FLAGS.optimizer_type == 'sgd' and FLAGS.inner_sgd_nesterov
+        and FLAGS.gauss_newton and FLAGS.single_batch_inner and not FLAGS.adaptive_inner_loop
+        and FLAGS.log_gn_quadratic and FLAGS.linesearch and FLAGS.fixed_step_size <= 0
+        and FLAGS.outer_weight_decay == 0 and FLAGS.gn_damping_mu == 0
+    ):
+        raise ValueError('inner_sgd_retry requires single-batch undamped Nesterov GN, '
+                         'quadratic diagnostics and line search without a fixed override or outer decay')
     if FLAGS.schedule_steps < 0:
         raise ValueError("schedule_steps must be nonnegative")
     schedule_steps = FLAGS.schedule_steps or FLAGS.total_steps
@@ -1020,7 +1029,7 @@ def main(argv):
         return train_state, rng_generator(), metrics
 
 
-    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step):
+    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step, *, retry=False):
         rng_generator = JaxRNG(rng)
         batch = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
 
@@ -1101,13 +1110,20 @@ def main(argv):
         except OverflowError:
             perplexity = jnp.float32("inf")
 
-        train_state = train_state.apply_gradients(grads=grads)
+        if retry:
+            # Scale only the final Optax update. Momentum and schedule counters
+            # advance exactly as for a fresh solve with half the scheduled LR.
+            updates, slots = train_state.tx.update(grads, train_state.opt_state, train_state.params)
+            params = optax.apply_updates(train_state.params, jax.tree.map(lambda u: 0.5 * u, updates))
+            train_state = train_state.replace(params=params, opt_state=slots, step=train_state.step + 1)
+        else:
+            train_state = train_state.apply_gradients(grads=grads)
 
         metrics = dict(
             linear_model_loss=loss,
             perplexity=perplexity,
             accuracy=accuracy,
-            learning_rate=lr_sched(train_state.step),
+            learning_rate=lr_sched(train_state.step) * (0.5 if retry else 1.0),
             gradient_norm=global_norm(grads),
             b_norm=b_norm,
             relative_residual=global_norm(grads) / (b_norm + 1e-12),
@@ -1543,6 +1559,12 @@ def main(argv):
             out_shardings=(train_state_partition, PS(), PS()),
             # donate_argnums=(0, 1),
         )
+        if FLAGS.inner_sgd_retry:
+            sharded_retry_step = pjit(
+                partial(train_step_gauss_newton, retry=True),
+                in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS(), PS()),
+                out_shardings=(train_state_partition, PS(), PS()),
+            )
     elif not FLAGS.gauss_newton:
 
         sharded_train_step = pjit(
@@ -1633,7 +1655,7 @@ def main(argv):
             commit = None
         solver_keys = (
             'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_loop_wd', 'inner_sgd_momentum', 'inner_sgd_nesterov', 'inner_b1', 'inner_b2',
+            'inner_loop_wd', 'inner_sgd_momentum', 'inner_sgd_nesterov', 'inner_sgd_retry', 'inner_b1', 'inner_b2',
             'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
             'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
             'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
@@ -2440,7 +2462,9 @@ def main(argv):
             else:
                 # ---------------- Existing (non-adaptive) behavior, unchanged math ----------------
                 outer_params_before = train_state.params
-                do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
+                if FLAGS.inner_sgd_retry:
+                    attempt_start, attempt_rng = inner_state, sharded_rng
+                do_gn_quadratic = FLAGS.log_gn_quadratic and (FLAGS.inner_sgd_retry or step % FLAGS.log_freq == 0)
                 for i in range(FLAGS.inner_loop_iter):
                     if FLAGS.single_batch_inner:
                         batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
@@ -2485,6 +2509,27 @@ def main(argv):
                     metrics.update(sharded_gn_quadratic_metrics(
                         train_state.params, inner_state.params, gn_quadratic_rng, batch))
 
+                if FLAGS.inner_sgd_retry:
+                    def usable_gain(value):
+                        return np.isfinite(value) and value > 0
+
+                    gain_key = 'gn_quad/loss_improvement'
+                    first_gain = float(metrics[gain_key])
+                    retried = not usable_gain(first_gain)
+                    if retried:
+                        print(f'Retrying inner solve at half LR after raw gain {first_gain}', flush=True)
+                        inner_state, sharded_rng = attempt_start, attempt_rng
+                        for i in range(FLAGS.inner_loop_iter):
+                            last = i + 1 == FLAGS.inner_loop_iter
+                            gn_quadratic_rng = sharded_rng
+                            inner_state, sharded_rng, metrics = sharded_retry_step(
+                                inner_state, train_state.params, sharded_rng, batch,
+                                FLAGS.inner_loop_wd, jnp.bool_(last))
+                        metrics.update(sharded_gn_quadratic_metrics(
+                            train_state.params, inner_state.params, gn_quadratic_rng, batch))
+                    valid_proposal = usable_gain(float(metrics[gain_key]))
+                    metrics.update(inner_retried=int(retried), first_attempt_gain=first_gain)
+
                 if FLAGS.export_update_geometry and not geometry_exported:
                     geometry_capture = capture_update_geometry(
                         train_state.params, inner_state.params, batch)
@@ -2510,7 +2555,19 @@ def main(argv):
                         dir_norm_val = global_norm(dir)
                         dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
 
-                    step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                    if FLAGS.inner_sgd_retry and not valid_proposal:
+                        step_size, losses = 0.0, []
+                    else:
+                        step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                    if FLAGS.inner_sgd_retry:
+                        improving = [(a, loss) for a, loss in losses
+                                     if np.isfinite(loss) and loss < baseline_loss]
+                        step_size = min(improving, key=lambda item: item[1])[0] if improving else 0.0
+                        metrics['outer_step_rejected'] = int(step_size == 0)
+                        if step_size == 0:
+                            print('Rejecting proposal; restoring pre-solve inner state', flush=True)
+                            inner_state = attempt_start
+                            losses.append((0.0, baseline_loss))
 
                     effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
                     print("Step size:", effective_step_size)
@@ -2518,7 +2575,7 @@ def main(argv):
                     defer_wandb({
                         "step_size": effective_step_size,
                         "global_step": step,
-                        "scaled_step_norm": effective_step_size * dir_norm,
+                        "scaled_step_norm": 0.0 if effective_step_size == 0 else effective_step_size * dir_norm,
                         "dir_norm": dir_norm,
                         "loss": baseline_loss,
                         }, step=step)
@@ -2530,8 +2587,11 @@ def main(argv):
                             "global_step": step,
                         }, step=step)
 
-                    updated_params = jax.tree_util.tree_map(lambda x, y: x + effective_step_size*y, train_state.params, dir)
-                    updated_params = apply_outer_decay(train_state.params, updated_params)
+                    if FLAGS.inner_sgd_retry and effective_step_size == 0:
+                        updated_params = train_state.params  # Avoid 0 * NaN.
+                    else:
+                        updated_params = jax.tree_util.tree_map(lambda x, y: x + effective_step_size*y, train_state.params, dir)
+                        updated_params = apply_outer_decay(train_state.params, updated_params)
                     if do_accepted_gn:
                         metrics.update(accepted_gn_comparison(
                             metrics, train_state.params, updated_params, batch,

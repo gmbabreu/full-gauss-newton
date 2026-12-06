@@ -14,6 +14,31 @@ TRAINER = Path(__file__).resolve().parents[1] / 'EasyLM/models/llama/llama_train
 
 
 class InnerSGDTest(unittest.TestCase):
+    def test_half_rate_retry_on_unstable_quadratic(self):
+        tree = ast.parse(TRAINER.read_text())
+        step = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                    and n.name == 'train_step_gauss_newton')
+        retry = next(n for n in step.body if isinstance(n, ast.If)
+                     and ast.unparse(n.test) == 'retry')
+        update = compile(ast.Module(body=retry.body, type_ignores=[]), str(TRAINER), 'exec')
+        matrix = np.diag([4., 1.])
+        target = np.ones(2)
+        tx = optax.sgd(0.09, 0.99, nesterov=True)
+        x = jnp.zeros(2)
+        slots = tx.init(x)
+        expected = np.zeros(2)
+        velocity = np.zeros(2)
+        for i in range(32):
+            grad = matrix.T @ (matrix @ expected - target)
+            velocity = 0.99 * velocity + grad
+            expected -= 0.045 * (grad + 0.99 * velocity)
+            state = SimpleNamespace(step=i, tx=tx, opt_state=slots, params=x, replace=SimpleNamespace)
+            ns = dict(train_state=state, grads=matrix.T @ (matrix @ x - target), jax=jax, optax=optax)
+            exec(update, ns)
+            x, slots = ns['train_state'].params, ns['train_state'].opt_state
+            np.testing.assert_allclose(x, expected, rtol=2e-6, atol=3e-7)
+        self.assertGreater(1 - 0.5 * np.sum((matrix @ x - target)**2), 0.95)
+
     def test_dense_quadratic(self):
         tree = ast.parse(TRAINER.read_text())
         factory = next(node for node in ast.walk(tree)
