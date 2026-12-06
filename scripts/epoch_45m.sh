@@ -10,7 +10,7 @@ esac
 
 arm=${1:-}
 case "$arm" in
-  gn|gn200)
+  gn|gn200|gn200-constant)
     target=1
     preset=gn_adam
     batch=256
@@ -28,20 +28,24 @@ case "$arm" in
           --optimizer.adamw_optimizer.end_lr=0.0015
           --optimizer.adamw_optimizer.weight_decay=0.01)
     ;;
-  *) echo "Usage: bash scripts/epoch_45m.sh {gn|adam|gn200|adam200} [preview|run]" >&2; exit 2 ;;
+  *) echo "Usage: bash scripts/epoch_45m.sh {gn|adam|gn200|gn200-constant|adam200} [preview|run]" >&2; exit 2 ;;
 esac
 
 checkpoint=gs://gfn-soo/checkpoints/script_runs/gn45_stage1/20261126T204955Z-92b6d6b7c1a8433a89f367b7e276e814/streaming_train_state
 warmup_tokens=50331648
 pool_tokens=849346560
 case "$arm" in
-  gn200|adam200)
+  gn200|gn200-constant|adam200)
     # Round the first cumulative boundary to the nearest shared B256 batch.
     shared_batch_tokens=$((256 * 1024))
     pool_tokens=$(( (200000000 - warmup_tokens + shared_batch_tokens / 2) / shared_batch_tokens * shared_batch_tokens ))
     name="${name}_200Mfirst"
     ;;
 esac
+if [[ "$arm" == gn200-constant ]]; then
+  args+=(--end_lr=0.0003 --replay_eval_batches=8)
+  name="${name}_constantLR3e-4"
+fi
 batches=$((pool_tokens / (batch * 1024)))
 total_steps=$((10 * batches))
 # Decay through the entire run, including repeated passes.

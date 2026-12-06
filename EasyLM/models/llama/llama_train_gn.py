@@ -78,6 +78,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     log_token_offset=-1,
     log_time_offset_s=0.0,
     log_initial_eval=False,
+    replay_eval_batches=0,  # Fixed solve batches to evaluate after each replay epoch.
     log_inner_steps=False,
     save_model_freq=0,
     save_milestone_freq=0,
@@ -724,6 +725,9 @@ def main(argv):
     tokenizer = AutoTokenizer.from_pretrained(FLAGS.tokenizer)
     dataset = DatasetFactory.load_dataset(FLAGS.train_dataset, tokenizer, allow_replay=True)
     replay_ls = replay_linesearch_iterator(FLAGS, tokenizer)
+    replay_length = FLAGS.train_dataset.huggingface_dataset.repeat_first_n_batches
+    if not 0 <= FLAGS.replay_eval_batches <= replay_length:
+        raise ValueError('replay_eval_batches must be between zero and the replay pool size')
     if FLAGS.load_dataset_state or FLAGS.cg_resume_state:
         dataset_state = cg_dataset if cg_metadata is not None else mlxu.load_pickle(FLAGS.load_dataset_state)
         if dataset_state is None:
@@ -2072,6 +2076,11 @@ def main(argv):
         if FLAGS.optimizer_type == 'cg' and FLAGS.save_model_freq > 0 and cg_metadata is None:
             progress.dataset_total_tokens = dataset_object.get_state_dict()['metadata']['dataset_total_tokens']
             save_checkpoint(train_state, ema=ema if FLAGS.weight_average else None)
+        replay_probe_indices = {
+            i * replay_length // FLAGS.replay_eval_batches
+            for i in range(FLAGS.replay_eval_batches)
+        }
+        replay_probe_batches = []
         geometry_exported = False
         cg_checkpoint_safe = True
         for step in step_counter:
@@ -2234,6 +2243,8 @@ def main(argv):
             do_accepted_gn = log_accepted_gn and step % FLAGS.log_freq == 0
             if FLAGS.single_batch_inner:
                 single_batch_, single_dataset_metrics_ = pull_training_batch('solve')
+                if step in replay_probe_indices:
+                    replay_probe_batches.append(single_batch_)
 
             ADAPTIVE_CHECKPOINTS_ALL = [1, 4, 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536,1792, 2048, 2560]
             if FLAGS.optimizer_type == 'cg':
@@ -2651,6 +2662,16 @@ def main(argv):
             if replay_ls is not None:
                 defer_wandb({key: single_dataset_metrics_[key] for key in (
                     'replay_completed_epochs', 'replay_next_batch_index', 'unique_solve_tokens')})
+            if replay_probe_batches and single_dataset_metrics_['replay_next_batch_index'] == 0:
+                timing.start()
+                probe_rng = jax.tree.map(lambda key: key.copy(), sharded_rng)
+                probe_losses = []
+                for probe_batch in replay_probe_batches:
+                    probe_rng, probe_metrics = sharded_eval_step(
+                        train_state.params, probe_rng, probe_batch)
+                    probe_losses.append(probe_metrics['eval_loss'])
+                defer_wandb({'replay_pool_eval_loss': jnp.mean(jnp.stack(probe_losses))})
+                timing.stop_eval()
             defer_wandb({'train_batch_size': actual_solve_batch_size}, step=step)
             if FLAGS.optimizer_type == 'cg':
                 n_actual, groups = microbatch_groups(
@@ -2678,6 +2699,7 @@ def main(argv):
                 or FLAGS.train_batch_growth_interval > 0
                 or FLAGS.optimizer_type == 'cg'
                 or do_condition
+                or 'replay_pool_eval_loss' in pending_record
                 or FLAGS.stop_after_first_outer_step)
             if should_log:
                 log_metrics = {}

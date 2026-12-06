@@ -151,7 +151,7 @@ def validate_flags(saved, current):
         'wandb_project', 'wandb_entity', 'output_dir', 'tmp_dir', 'experiment_id',
         'notes', 'logger', 'log_all_worker', 'save_model_freq', 'save_milestone_freq',
         'checkpointer', 'param_count', 'param_count_nonembed', 'training_progress',
-        'log_time_offset_s'}
+        'log_time_offset_s', 'replay_eval_batches'}
     changed = sorted(k for k in set(saved) | set(current)
                      if k not in ignored
                      and not k.startswith(('condition_', 'spectrum_'))
