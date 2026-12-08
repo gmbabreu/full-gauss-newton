@@ -2497,7 +2497,6 @@ def main(argv):
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
                     if FLAGS.log_inner_steps:
                         if i == 0 or (i + 1) % 10 == 0 or (i + 1) == FLAGS.inner_loop_iter:
-                            print(f"inner_step={i} relative_residual={float(metrics['relative_residual']):.6e}", flush=True)
                             wandb.log({
                                 'inner_step': step * FLAGS.inner_loop_iter + i,
                                 'inner_relative_residual': float(metrics['relative_residual']),
