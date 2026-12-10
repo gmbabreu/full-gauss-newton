@@ -29,8 +29,13 @@ class DatasetFactory(object):
         return mlxu.update_config_dict(config, updates)
 
     @classmethod
-    def load_dataset(cls, config, tokenizer, **kwargs):
+    def load_dataset(cls, config, tokenizer, *, allow_replay=False, **kwargs):
         config = cls.get_default_config(config)
+        hf = config.huggingface_dataset
+        if hf.repeat_first_n_tokens and (
+                not allow_replay or config.type != 'huggingface'
+                or not hf.streaming or hf.pretokenized_dataset_dir):
+            raise ValueError('Batch replay requires a raw streaming HF training dataset')
         text_processor = TextProcessor(config.text_processor, tokenizer)
         if config.type == 'huggingface' and config.huggingface_dataset.pretokenized_dataset_dir != '':
             return OptHuggingfaceDataset(
@@ -171,6 +176,7 @@ class HuggingfaceDataset(object):
         config.always_start_with_bos = False
         config.batch_token_dtype = 'i4'
         config.tokens_count_at_start = 0        
+        config.repeat_first_n_tokens = 0
         config.shuffle_data = True
         config.shuffle_seed = 42
         config.shuffle_buffer_size = 100_000
@@ -179,6 +185,13 @@ class HuggingfaceDataset(object):
 
     def __init__(self, config, tokenizer, text_processor):
         self.config = self.get_default_config(config)
+        repeat = self.config.repeat_first_n_tokens
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 0:
+            raise ValueError('repeat_first_n_tokens must be a nonnegative integer')
+        if repeat and (self.config.tokens_count_at_start != 0
+                       or not isinstance(self.config.batch_size, int)
+                       or self.config.batch_size <= 0 or self.config.seq_length <= 0):
+            raise ValueError('Replay requires a fixed positive batch size/sequence length and tokens_count_at_start=0')
         print(config,self.config)
         name = self.config.name if self.config.name != '' else None
         split = self.config.split if self.config.split != '' else None
@@ -208,31 +221,61 @@ class HuggingfaceDataset(object):
         loss_mask_buffer = state['loss_mask_buffer']
         examples_consumed = state['examples_consumed']
         total_tokens = state['metadata']['dataset_total_tokens']
+        repeat = self.config.repeat_first_n_tokens
         dataset_iterator = islice(iter(self._dataset), examples_consumed, None)
         while True:
             batch_size = int(self.config.batch_size)
             chunk_size = batch_size * self.config.seq_length
-            if len(token_buffer) <= chunk_size + 1:
-                try:
-                    example = next(dataset_iterator)
-                except StopIteration:
-                    return
-                tokens, loss_masks = self.text_processor(example)
-                token_buffer.extend(tokens)
-                loss_mask_buffer.extend(loss_masks)
-                examples_consumed += 1
-                continue
-            total_tokens += chunk_size
+            inputs, targets, masks = [], [], []
+            while len(inputs) < chunk_size:
+                take = chunk_size - len(inputs)
+                if repeat:
+                    offset = total_tokens % repeat
+                    if offset == 0 and total_tokens:
+                        dataset_iterator = iter(self._dataset)
+                        examples_consumed = 0
+                        token_buffer = []
+                        loss_mask_buffer = []
+                    take = min(take, repeat - offset)
+                while len(token_buffer) <= take + 1:
+                    try:
+                        example = next(dataset_iterator)
+                    except StopIteration:
+                        if repeat and len(token_buffer) >= take + 1:
+                            break
+                        if repeat:
+                            raise ValueError(f'Replay source cannot supply {repeat} packed tokens')
+                        return
+                    tokens, loss_masks = self.text_processor(example)
+                    token_buffer.extend(tokens)
+                    loss_mask_buffer.extend(loss_masks)
+                    examples_consumed += 1
+                # Preserve each position's original next-token target across wraps.
+                if inputs:
+                    inputs.extend(token_buffer[:take])
+                    targets.extend(token_buffer[1:take + 1])
+                    masks.extend(loss_mask_buffer[1:take + 1])
+                else:
+                    inputs = token_buffer[:take]
+                    targets = token_buffer[1:take + 1]
+                    masks = loss_mask_buffer[1:take + 1]
+                token_buffer = token_buffer[take:]
+                loss_mask_buffer = loss_mask_buffer[take:]
+                total_tokens += take
+            shape = (batch_size, self.config.seq_length)
             batch = {
-                'input_tokens': np.array(token_buffer[:chunk_size], dtype=self.config.batch_token_dtype).reshape(batch_size, self.config.seq_length),
-                'target_tokens': np.array(token_buffer[1:chunk_size + 1], dtype=self.config.batch_token_dtype).reshape(batch_size, self.config.seq_length),
-                'loss_masks': np.array(loss_mask_buffer[1:chunk_size + 1], dtype=np.float32).reshape(batch_size, self.config.seq_length),
+                'input_tokens': np.asarray(inputs, dtype=self.config.batch_token_dtype).reshape(shape),
+                'target_tokens': np.asarray(targets, dtype=self.config.batch_token_dtype).reshape(shape),
+                'loss_masks': np.asarray(masks, dtype=np.float32).reshape(shape),
             }
             if self.config.always_start_with_bos:
                 batch['input_tokens'][:, 0] = self.tokenizer.bos_token_id
-            token_buffer = token_buffer[chunk_size:]
-            loss_mask_buffer = loss_mask_buffer[chunk_size:]
             self.metadata = dict(dataset_example_index=examples_consumed - 1, dataset_total_tokens=total_tokens)
+            if repeat:
+                self.metadata.update(
+                    replay_completed_epochs=total_tokens // repeat,
+                    replay_next_token_index=total_tokens % repeat,
+                    unique_solve_tokens=min(total_tokens, repeat))
             self._live_state = dict(examples_consumed=examples_consumed,
                 token_buffer=list(token_buffer), loss_mask_buffer=list(loss_mask_buffer),
                 metadata=dict(self.metadata))
@@ -245,6 +288,11 @@ class HuggingfaceDataset(object):
             tokenizer_vocab_size=len(self.tokenizer), **deepcopy(self._live_state))
 
     def load_state_dict(self, state_dict, *, allow_batch_size_change=False):
+        repeat = self.config.repeat_first_n_tokens
+        if state_dict.get('config', {}).get('repeat_first_n_tokens', 0) != repeat:
+            raise ValueError('Dataset resume changed repeat_first_n_tokens')
+        if repeat and (allow_batch_size_change or state_dict.get('packed_state_version') != 1):
+            raise ValueError('Batch replay requires a fixed batch size and a packed snapshot')
         if state_dict.get('packed_state_version') != 1:
             if 'config' in state_dict:
                 self.config.update(mlxu.ConfigDict(state_dict['config']))
@@ -320,6 +368,7 @@ class OptHuggingfaceDataset(object):
     def get_default_config(updates=None):
         config = mlxu.config_dict()
         config.pretokenized_dataset_dir = ''  # Directory of pre-tokenized dataset
+        config.repeat_first_n_tokens = 0
         config.seq_length = 1024
         config.batch_size = 8
         config.always_start_with_bos = False
@@ -373,6 +422,8 @@ class OptHuggingfaceDataset(object):
             config (dict): Configuration dictionary.
         """
         self.config = self.get_default_config(config)
+        if self.config.repeat_first_n_tokens:
+            raise ValueError('repeat_first_n_tokens requires a raw Hugging Face dataset')
         if not hasattr(self, 'config'):
             raise ValueError("Configuration is missing.")
         

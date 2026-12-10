@@ -297,38 +297,16 @@ commands and parsing behavior remain untouched. Explicit checkpoint recovery
 creates a new logging/output experiment here; reattaching an old W&B history is
 outside this interface.
 
-## Epoch replay restrictions
+## Epoch replay
 
-The same tooling commit applies to both bases; replay flags are absent from common
-presets. `epoch` accepts explicit
-`train_dataset.huggingface_dataset.repeat_first_n_batches=N`. `main` does not define
-this flag. The tooling passes it through without promising solver support.
+For AdamW or fixed-batch Adam-GN on raw streaming Hugging Face training data,
+set `--train_dataset.huggingface_dataset.repeat_first_n_tokens=N`. Zero
+disables replay. A positive value repeats the first N packed solve-token
+positions, even when the prefix ends inside a batch. Training duration still
+comes from `total_steps`. GN line search uses a separate advancing stream.
 
-The existing epoch trainer authorizes GN replay only for non-adaptive **Adam-GN**
-(`optimizer_type=adamw`, `gauss_newton=True`), positive inner iterations,
-`single_batch_inner=True`, raw HF streaming, matching fixed positive batch sizes,
-no batch growth, zero-origin solve tokens, explicit positive `ls_eval_batches`,
-fresh solver/data initialization, parameter-only checkpoint loading, empty
-`load_dataset_state`/`cg_resume_state`, **explicit zero** reporting offsets, and
-zero model/milestone save frequencies. Validation replay stays disabled. The
-line-search stream is independent and single-pass, using the next shuffle seed;
-only the solve stream repeats. Muon-GN, SGD-GN, and PCG replay are unsupported.
-
-An epoch-only preview for the authorized GN path:
-
-```bash
-bash scripts/tpu.sh 2 run gn_adam --dry-run \
-  --train_dataset.huggingface_dataset.repeat_first_n_batches=100 \
-  --log_step_offset=0 --log_token_offset=0
-```
-
-Epoch's first-order replay validator separately requires raw-HF ordinary AdamW,
-accumulation 1, no pretokenization/weight averaging/outer-loop method, zero-origin
-start tokens and start step, zero/default reporting offsets, and validation replay
-disabled. A full-state transition from non-replay to replay has additional FP32,
-complete packed checkpoint, parent budget, and progress restrictions. See
-`validate_replay_config`/`validate_resume_metadata` in `EasyLM/training_resume.py`
-on epoch. None of these restrictions are relaxed by the tooling.
+The 45M paper experiment uses `N=149684224` for both optimizers. The
+50,331,648-token checkpoint offset is reported separately from the replay budget.
 
 ## Branch delivery and local validation
 
