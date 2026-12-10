@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parent.parent
 PRESETS = ROOT / 'scripts' / 'presets'
 BATCH = 'train_dataset.huggingface_dataset.batch_size'
 WARMUP_150M = 'trainstate_params::gs://gfn-soo/checkpoints/warmup_150m/1_0/streaming_train_state'
-WARMUP_150M_TOKENS = 4578 * 32 * 1024
 IDENTITY_FLAGS = {'experiment_id', 'wandb_run_id', 'resume_from', 'program'}
 
 
