@@ -36,7 +36,7 @@ def config(monkeypatch):
     config = DatasetFactory.get_default_config()
     config.text_processor.fields = '[prefix],text'
     config.huggingface_dataset.update(dict(batch_size=4, seq_length=5,
-        repeat_first_n_batches=4, shuffle_buffer_size=13))
+        repeat_first_n_tokens=80, shuffle_buffer_size=13))
     return config
 
 
@@ -71,10 +71,10 @@ def router(config):
 
 def test_shared_solve_prefix_and_uninterrupted_line_search(config):
     adam_config = copy.deepcopy(config)
-    adam_config.huggingface_dataset.update(dict(batch_size=2, repeat_first_n_batches=8))
+    adam_config.huggingface_dataset.update(dict(batch_size=2))
     adam = iter(loader(adam_config))
     pull, progress = router(config)
-    config.huggingface_dataset.update(dict(shuffle_seed=43, repeat_first_n_batches=0))
+    config.huggingface_dataset.update(dict(shuffle_seed=43, repeat_first_n_tokens=0))
     fresh = iter(loader(config))
     first_pass = []
     for i in range(12):
@@ -95,7 +95,7 @@ def test_shared_solve_prefix_and_uninterrupted_line_search(config):
 
 
 def test_disabled_keeps_one_iterator(config):
-    config.huggingface_dataset.repeat_first_n_batches = 0
+    config.huggingface_dataset.repeat_first_n_tokens = 0
     pull, _ = router(config)
     baseline = iter(loader(config))
     for role in ('solve', 'linesearch') * 5:
@@ -127,7 +127,29 @@ def test_old_resume_defaults():
     old = dict(train_dataset={'huggingface_dataset': {}}, eval_dataset={'huggingface_dataset': {}})
     current = copy.deepcopy(old)
     for dataset in current.values():
-        dataset['huggingface_dataset']['repeat_first_n_batches'] = 0
+        dataset['huggingface_dataset']['repeat_first_n_tokens'] = 0
     assert normalize_replay_defaults(old) == current
-    current['train_dataset']['huggingface_dataset']['repeat_first_n_batches'] = 4
+    current['train_dataset']['huggingface_dataset']['repeat_first_n_tokens'] = 4
     assert normalize_replay_defaults(old) != normalize_replay_defaults(current)
+
+
+@pytest.mark.parametrize('budget', [1, 7, 23])
+def test_exact_token_budget_across_batch_and_resume(config, budget):
+    config.huggingface_dataset.always_start_with_bos = False
+    config.huggingface_dataset.repeat_first_n_tokens = 0
+    baseline = iter(loader(config))
+    batches = [next(baseline)[0] for _ in range(2)]
+    config.huggingface_dataset.repeat_first_n_tokens = budget
+    dataset = loader(config)
+    replay = iter(dataset)
+    for step in range(3):
+        batch, meta = next(replay)
+        for key in batch:
+            prefix = np.concatenate([b[key].ravel() for b in batches])[:budget]
+            expected = prefix[np.arange(step * 20, (step + 1) * 20) % budget]
+            np.testing.assert_array_equal(batch[key].ravel(), expected)
+        assert meta['replay_next_token_index'] == (step + 1) * 20 % budget
+        snapshot = dataset.get_state_dict()
+        dataset = loader(config)
+        dataset.load_state_dict(snapshot)
+        replay = iter(dataset)

@@ -512,7 +512,7 @@ def validate_ls_reuse(config):
 
 def replay_linesearch_iterator(flags, tokenizer):
     """Use a second, uninterrupted shuffle only for fixed-prefix Adam-GN."""
-    if not flags.train_dataset.huggingface_dataset.repeat_first_n_batches:
+    if not flags.train_dataset.huggingface_dataset.repeat_first_n_tokens:
         return None
     if (flags.optimizer_type != 'adamw' or not flags.gauss_newton
             or not flags.single_batch_inner or flags.adaptive_inner_loop
@@ -522,7 +522,7 @@ def replay_linesearch_iterator(flags, tokenizer):
             or not flags.train_dataset.huggingface_dataset.shuffle_data):
         raise ValueError('GN replay requires fresh fixed-batch Adam-GN with a separate shuffled line-search stream')
     config = copy.deepcopy(flags.train_dataset)
-    config.huggingface_dataset.repeat_first_n_batches = 0
+    config.huggingface_dataset.repeat_first_n_tokens = 0
     config.huggingface_dataset.shuffle_seed += 1
     return iter(DatasetFactory.load_dataset(config, tokenizer))
 
@@ -2649,7 +2649,7 @@ def main(argv):
             timing.stop_train_interval(completed_update=True)
             if replay_ls is not None:
                 defer_wandb({key: single_dataset_metrics_[key] for key in (
-                    'replay_completed_epochs', 'replay_next_batch_index', 'unique_solve_tokens')})
+                    'replay_completed_epochs', 'replay_next_token_index', 'unique_solve_tokens')})
             defer_wandb({'train_batch_size': actual_solve_batch_size}, step=step)
             if FLAGS.optimizer_type == 'cg':
                 n_actual, groups = microbatch_groups(

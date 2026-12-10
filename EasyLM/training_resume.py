@@ -13,13 +13,22 @@ def resume_companion_paths(checkpoint_path):
             for name in ("metadata", "dataset", "complete")}
 
 
+def replay_token_budget(config):
+    if 'repeat_first_n_tokens' in config:
+        return config['repeat_first_n_tokens']
+    batches = config.get('repeat_first_n_batches', 0)
+    return batches * config['batch_size'] * config['seq_length'] if batches else 0
+
+
 def normalize_replay_defaults(flags):
     """Older checkpoints predate the disabled-by-default dataset replay option."""
     flags = dict(flags)
     for key in ('train_dataset', 'eval_dataset'):
         dataset = flags.get(key, {})
         if 'huggingface_dataset' in dataset:
-            hf = {'repeat_first_n_batches': 0, **dataset['huggingface_dataset']}
+            hf = dict(dataset['huggingface_dataset'])
+            hf['repeat_first_n_tokens'] = replay_token_budget(hf)
+            hf.pop('repeat_first_n_batches', None)
             flags[key] = {**dataset, 'huggingface_dataset': hf}
     return flags
 

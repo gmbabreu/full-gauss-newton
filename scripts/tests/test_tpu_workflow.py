@@ -113,7 +113,7 @@ class PresetTests(unittest.TestCase):
                 self.assertEqual(f['eval_dataset.huggingface_dataset.batch_size'], 128)
                 self.assertEqual(f['llama.base_model'], '150M')
                 self.assertFalse(f['eval_dataset.huggingface_dataset.shuffle_data'])
-                self.assertFalse(any('repeat_first_n_batches' in k for k in f))
+                self.assertFalse(any('repeat_first_n_tokens' in k for k in f))
                 if name == 'adam':
                     self.assertNotIn('gauss_newton', f)
                     self.assertNotIn('optimizer_type', f)
