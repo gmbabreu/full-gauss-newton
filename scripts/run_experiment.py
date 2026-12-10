@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 ROOT = Path(__file__).resolve().parent.parent
 PRESETS = ROOT / 'scripts' / 'presets'
 BATCH = 'train_dataset.huggingface_dataset.batch_size'
+WARMUP_150M = 'trainstate_params::gs://gfn-soo/checkpoints/warmup_150m/1_0/streaming_train_state'
+WARMUP_150M_TOKENS = 4578 * 32 * 1024
 IDENTITY_FLAGS = {'experiment_id', 'wandb_run_id', 'resume_from', 'program'}
 
 
@@ -47,6 +49,14 @@ def resolve(preset, overrides):
         if explicit['train_dataset_batch_size'] != explicit[BATCH]:
             raise ValueError('Conflicting explicit training batch sizes')
     flags.update(explicit)
+    uses_shared_warmup = (
+        flags['llama.base_model'] == '150M' and flags['load_checkpoint'] == WARMUP_150M
+        and not flags.get('cg_resume_state') and not flags.get('load_dataset_state')
+    )
+    if not uses_shared_warmup:
+        for key in ('log_step_offset', 'log_token_offset'):
+            if key not in explicit and key not in spec['flags']:
+                flags.pop(key, None)
     batch = explicit.get('train_dataset_batch_size', explicit.get(BATCH,
                          flags['train_dataset_batch_size']))
     flags['train_dataset_batch_size'] = batch
