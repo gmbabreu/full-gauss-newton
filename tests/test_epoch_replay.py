@@ -11,7 +11,6 @@ import pytest
 
 from EasyLM.data import DatasetFactory
 from EasyLM.training_progress import resolve_progress
-from EasyLM.training_resume import normalize_replay_defaults
 
 
 class Tokenizer:
@@ -123,14 +122,13 @@ def test_packed_snapshot_across_wrap(config, count):
             np.testing.assert_array_equal(batch[key], expected[key])
 
 
-def test_old_resume_defaults():
-    old = dict(train_dataset={'huggingface_dataset': {}}, eval_dataset={'huggingface_dataset': {}})
-    current = copy.deepcopy(old)
-    for dataset in current.values():
-        dataset['huggingface_dataset']['repeat_first_n_tokens'] = 0
-    assert normalize_replay_defaults(old) == current
-    current['train_dataset']['huggingface_dataset']['repeat_first_n_tokens'] = 4
-    assert normalize_replay_defaults(old) != normalize_replay_defaults(current)
+def test_resume_rejects_changed_replay_budget(config):
+    dataset = loader(config)
+    next(iter(dataset))
+    snapshot = dataset.get_state_dict()
+    config.huggingface_dataset.repeat_first_n_tokens += 1
+    with pytest.raises(ValueError, match='repeat_first_n_tokens'):
+        loader(config).load_state_dict(snapshot)
 
 
 @pytest.mark.parametrize('budget', [1, 7, 23])

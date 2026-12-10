@@ -13,26 +13,6 @@ def resume_companion_paths(checkpoint_path):
             for name in ("metadata", "dataset", "complete")}
 
 
-def replay_token_budget(config):
-    if 'repeat_first_n_tokens' in config:
-        return config['repeat_first_n_tokens']
-    batches = config.get('repeat_first_n_batches', 0)
-    return batches * config['batch_size'] * config['seq_length'] if batches else 0
-
-
-def normalize_replay_defaults(flags):
-    """Older checkpoints predate the disabled-by-default dataset replay option."""
-    flags = dict(flags)
-    for key in ('train_dataset', 'eval_dataset'):
-        dataset = flags.get(key, {})
-        if 'huggingface_dataset' in dataset:
-            hf = dict(dataset['huggingface_dataset'])
-            hf['repeat_first_n_tokens'] = replay_token_budget(hf)
-            hf.pop('repeat_first_n_batches', None)
-            flags[key] = {**dataset, 'huggingface_dataset': hf}
-    return flags
-
-
 def validate_resume_metadata(metadata, complete, flags):
     if not isinstance(metadata, dict) or metadata.get("resume_version") != 1:
         raise ValueError("Checkpoint lacks complete RNG/data resume metadata")
@@ -46,8 +26,7 @@ def validate_resume_metadata(metadata, complete, flags):
             or complete.get("snapshot_id") != metadata["snapshot_id"]
             or complete.get("step") != metadata["step"]):
         raise ValueError("Checkpoint is incomplete or its completion record does not match")
-    saved = normalize_replay_defaults(metadata["flags"])
-    flags = normalize_replay_defaults(flags)
+    saved = metadata["flags"]
     keys = ("seed", "mesh_dim", "dtype", "param_dtype", "total_steps", "tokenizer",
             "llama", "optimizer", "train_dataset", "train_dataset_batch_size",
             "eval_dataset", "eval_steps", "eval_freq", "log_freq", "weight_average",

@@ -7,8 +7,6 @@ import json
 import base64
 from multiprocessing import Pool
 
-from EasyLM.training_resume import replay_token_budget
-
 import mlxu
 import numpy as np
 from datasets import load_dataset, load_from_disk, Dataset
@@ -291,7 +289,7 @@ class HuggingfaceDataset(object):
 
     def load_state_dict(self, state_dict, *, allow_batch_size_change=False):
         repeat = self.config.repeat_first_n_tokens
-        if replay_token_budget(state_dict.get('config', {})) != repeat:
+        if state_dict.get('config', {}).get('repeat_first_n_tokens', 0) != repeat:
             raise ValueError('Dataset resume changed repeat_first_n_tokens')
         if repeat and (allow_batch_size_change or state_dict.get('packed_state_version') != 1):
             raise ValueError('Batch replay requires a fixed batch size and a packed snapshot')
