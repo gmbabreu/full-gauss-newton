@@ -140,6 +140,9 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     single_batch_inner=False,
     ls_lambdas='',
     fixed_step_size=0.0,
+    outer_cosine_steps=0,
+    outer_cosine_start=0.0,
+    outer_cosine_end=0.0,
     ls_reuse_lag=0,  # 0: fresh data; positive: reuse past solve batches.
     ls_eval_batches=0,  # 0 means: default to inner_loop_iter
     outer_momentum_beta=0.0,
@@ -494,6 +497,28 @@ def get_tpu_metrics():
     return out
 
 
+def validate_outer_cosine(config):
+    if config.outer_cosine_steps == 0:
+        return
+    if config.outer_cosine_steps < 2:
+        raise ValueError('outer_cosine_steps must be zero or at least two')
+    start, end = config.outer_cosine_start, config.outer_cosine_end
+    if not (math.isfinite(start) and start > 0 and 0 <= end <= start):
+        raise ValueError('outer cosine requires finite start > 0 and 0 <= end <= start')
+    if config.fixed_step_size > 0:
+        raise ValueError('outer cosine conflicts with positive fixed_step_size')
+    if config.optimizer_type != 'adamw' or not config.gauss_newton or config.adaptive_inner_loop:
+        raise ValueError('outer cosine requires nonadaptive GN-Adam')
+
+
+def outer_step_override(config, step):
+    if config.outer_cosine_steps == 0:
+        return config.fixed_step_size if config.fixed_step_size > 0 else None
+    progress = min(step / (config.outer_cosine_steps - 1), 1.0)
+    span = config.outer_cosine_start - config.outer_cosine_end
+    return config.outer_cosine_end + 0.5 * span * (1.0 + math.cos(math.pi * progress))
+
+
 def validate_ls_reuse(config):
     if config.ls_reuse_lag < 0:
         raise ValueError('ls_reuse_lag must be nonnegative')
@@ -540,6 +565,7 @@ def reused_ls_batch(history, current):
 
 
 def main(argv):
+    validate_outer_cosine(FLAGS)
     validate_ls_reuse(FLAGS)
     if FLAGS.n_micro < 0 or FLAGS.cg_n_micro <= 0:
         raise ValueError('n_micro must be nonnegative; cg_n_micro must be positive')
@@ -2462,6 +2488,7 @@ def main(argv):
 
             else:
                 # ---------------- Existing (non-adaptive) behavior, unchanged math ----------------
+                override = outer_step_override(FLAGS, step)
                 outer_params_before = train_state.params
                 do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
                 log_inner_quadratic = FLAGS.gauss_newton and FLAGS.log_inner_steps
@@ -2547,7 +2574,7 @@ def main(argv):
 
                     step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
 
-                    effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
+                    effective_step_size = step_size if override is None else override
                     print("Step size:", effective_step_size)
                     dir_norm = float(jax.device_get(global_norm(dir)))
                     defer_wandb({
@@ -2555,6 +2582,7 @@ def main(argv):
                         "global_step": step,
                         "scaled_step_norm": effective_step_size * dir_norm,
                         "dir_norm": dir_norm,
+                        "linesearch_step_size": step_size,
                         "loss": baseline_loss,
                         }, step=step)
                     for (_step_size, _loss) in losses:
@@ -2590,8 +2618,9 @@ def main(argv):
                             jax.device_get(update_balance_metrics(dir)),
                             step=step,
                         )
-                    effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else 1.0
-                    if FLAGS.fixed_step_size > 0.0:
+                    effective_step_size = 1.0 if override is None else override
+                    metrics["step_size"] = effective_step_size
+                    if override is not None:
                         updated_params = jax.tree_util.tree_map(
                             lambda outer, direction: outer + effective_step_size * direction,
                             train_state.params, dir)
