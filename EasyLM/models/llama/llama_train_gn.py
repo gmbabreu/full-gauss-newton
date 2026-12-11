@@ -85,6 +85,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     eval_steps=0,
     gradient_accumulation_steps=1,   # Dead flag
     inner_loop_iter=100,
+    inner_batch_splits=1,  # Total inner updates remain inner_loop_iter.
     tokenizer='openlm-research/open_llama_3b_v2',
     train_dataset_batch_size=8,
     train_batch_growth_interval=0,
@@ -379,6 +380,42 @@ def microbatch_groups(batch_size, n_requested, data_shards):
     return n_actual, tuple(group for group in groups if group[1] > 0)
 
 
+def validate_inner_batch_splits(config):
+    """Only the fixed, single-batch Adam-GN loop supports cyclic slices."""
+    splits = config.inner_batch_splits
+    if isinstance(splits, bool) or not isinstance(splits, numbers.Integral) or splits < 1:
+        raise ValueError('inner_batch_splits must be a positive integer')
+    if splits > 1 and not (
+            config.gauss_newton and config.optimizer_type == 'adamw'
+            and config.single_batch_inner and not config.adaptive_inner_loop
+            and config.inner_loop_iter >= splits):
+        raise ValueError('inner_batch_splits > 1 requires nonadaptive single-batch '
+                         'Adam-GN and inner_loop_iter >= inner_batch_splits')
+
+
+def inner_split_size(batch_size, splits, data_shards, n_micro):
+    if batch_size <= 0 or batch_size % splits:
+        raise ValueError('Solve batch must be positive and divisible by inner_batch_splits')
+    piece_size = batch_size // splits
+    # Use the same sharding and microbatch rules as the existing GN step.
+    microbatch_groups(piece_size, n_micro, data_shards)
+    return piece_size
+
+
+def split_inner_solve_batch(batch, splits, data_shards, n_micro):
+    """Contiguous host views; loader metadata is returned separately from batch."""
+    if splits == 1:
+        return (batch,)
+    size = batch['input_tokens'].shape[0]
+    piece_size = inner_split_size(size, splits, data_shards, n_micro)
+    for key, value in batch.items():
+        if not getattr(value, 'ndim', 0) or value.shape[0] != size:
+            raise ValueError(f'Solve batch field {key!r} must have {size} sequences')
+    return tuple(
+        {key: value[start:start + piece_size] for key, value in batch.items()}
+        for start in range(0, size, piece_size))
+
+
 def weighted_microbatch_sum(batch, groups, contribution_fn, zero):
     batch_size = batch['input_tokens'].shape[0]
     total = zero
@@ -546,6 +583,7 @@ def main(argv):
     FLAGS.n_micro = FLAGS.n_micro or FLAGS.cg_n_micro
     # Retain the effective legacy field for existing resume/export schemas.
     FLAGS.cg_n_micro = FLAGS.n_micro
+    validate_inner_batch_splits(FLAGS)
     if FLAGS.schedule_steps < 0:
         raise ValueError("schedule_steps must be nonnegative")
     schedule_steps = FLAGS.schedule_steps or FLAGS.total_steps
@@ -1774,6 +1812,9 @@ def main(argv):
 
     mesh = LLaMAConfigurator.get_jax_mesh(FLAGS.mesh_dim)
     data_shards = int(mesh.shape['dp'] * mesh.shape['fsdp'])
+    if FLAGS.inner_batch_splits > 1:
+        inner_split_size(FLAGS.train_dataset_batch_size, FLAGS.inner_batch_splits,
+                         data_shards, FLAGS.n_micro)
     if FLAGS.train_batch_growth_interval > 0:
         if not isinstance(dataset, HuggingfaceDataset):
             raise ValueError("Batch growth requires the raw HuggingfaceDataset loader")
@@ -2463,16 +2504,22 @@ def main(argv):
                 # ---------------- Existing (non-adaptive) behavior, unchanged math ----------------
                 outer_params_before = train_state.params
                 do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
+                inner_batches = None
+                if FLAGS.inner_batch_splits > 1:
+                    inner_batches = split_inner_solve_batch(
+                        single_batch_, FLAGS.inner_batch_splits, data_shards, FLAGS.n_micro)
                 for i in range(FLAGS.inner_loop_iter):
                     if FLAGS.single_batch_inner:
                         batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
+                        if inner_batches is not None:
+                            batch_ = inner_batches[i % len(inner_batches)]
                     else:
                         batch_, dataset_metrics_ = pull_training_batch('solve')
                     batch = jax.tree.map(
                         lambda x: jax.lax.with_sharding_constraint(x, PS(('dp', 'fsdp'))),
                         batch_
                     )
-                    if i == 0 and do_condition:
+                    if i == 0 and do_condition and inner_batches is None:
                         condition_batch = batch
                     is_last_step = jnp.bool_(
                         FLAGS.log_inner_steps or (i + 1) == FLAGS.inner_loop_iter
@@ -2502,6 +2549,15 @@ def main(argv):
                         alpha = FLAGS.weight_average_decay
                         ema = jax.tree_util.tree_map(lambda x, y: alpha*x + (1-alpha)*y, ema, inner_state.params)
 
+                # Inner residuals describe the active slice. Outer diagnostics
+                # always use the original solve batch, without another fetch.
+                if inner_batches is not None and (do_gn_quadratic or do_condition
+                        or (FLAGS.export_update_geometry and not geometry_exported)):
+                    batch = jax.tree.map(
+                        lambda x: jax.lax.with_sharding_constraint(x, PS(('dp', 'fsdp'))),
+                        single_batch_)
+                    if do_condition:
+                        condition_batch = batch
                 if do_gn_quadratic:
                     metrics.update(sharded_gn_quadratic_metrics(
                         train_state.params, inner_state.params, gn_quadratic_rng, batch))

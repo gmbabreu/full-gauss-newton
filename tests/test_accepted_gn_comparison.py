@@ -50,18 +50,19 @@ class State:
 class AcceptedGNComparisonTest(unittest.TestCase):
     def run_update(self, solver='cg', *, enabled=True, step=0, fixed=0.,
                    linesearch=True, armijo=False, restricted=None, export=False,
-                   exported=False):
+                   exported=False, splits=1):
         flags = SimpleNamespace(
             export_update_geometry=export,
             optimizer_type=solver, log_gn_quadratic=enabled, log_freq=2,
             normalize_step=False, outer_momentum_beta=0., outer_weight_decay=0.,
-            single_batch_inner=True, inner_loop_iter=1, inner_loop_wd=0.,
+            single_batch_inner=True, inner_batch_splits=splits,
+            inner_loop_iter=splits, inner_loop_wd=0.,
             log_inner_steps=False, log_update_balance=False, weight_average=False,
             linesearch=linesearch, gauss_newton=True, n_micro=3,
             cg_interpolation_lambda=1., cg_lambda_batch_denominator=0,
             cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=armijo,
             armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=7,
-            ls_eval_batches=2)
+            ls_eval_batches=2, ls_reuse_lag=0)
         if restricted:
             setattr(flags, *restricted)
         # Paired targets, unequal sequence mask lengths, and one all-masked row.
@@ -93,7 +94,8 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                 base, candidate)
 
         for name in ('gn_quadratic_summary', 'measure_gn_quadratic',
-                     'accepted_gn_comparison', 'microbatch_groups', 'microbatched_loss_fn'):
+                     'accepted_gn_comparison', 'microbatch_groups', 'microbatched_loss_fn',
+                     'inner_split_size', 'split_inner_solve_batch'):
             execute([function(name)], ns)
         ns['parallel_loss_fn'] = jax.jit(loss)
         micro_loss = ns['microbatched_loss_fn']
@@ -149,7 +151,10 @@ class AcceptedGNComparisonTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             execute(main.body[gate_index:gate_index + 2] + [schedule], ns)
-            execute([function('run_linesearch'), function('pull_ls_batches_and_baseline')], ns)
+            wrapper = ast.parse('def make_ls():\n    ls_reused_tokens = 0\n    return pull_ls_batches_and_baseline\n').body[0]
+            wrapper.body.insert(-1, function('pull_ls_batches_and_baseline'))
+            execute([function('run_linesearch'), wrapper], ns)
+            ns['pull_ls_batches_and_baseline'] = ns['make_ls']()
             execute(branch.body if solver == 'cg' else branch.orelse[0].orelse, ns, loop=True)
         return ns, evaluations, pulls, records, caught, loss, solve
 
@@ -178,6 +183,22 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                     np.testing.assert_array_equal(calls[-1][1], calls[-2][1])
                     np.testing.assert_array_equal(calls[-1][1], jax.random.PRNGKey(17))
                     self.assertEqual(pulls, ['linesearch', 'linesearch'])
+
+    def test_split_accepted_diagnostics_use_full_solve_batch(self):
+        # The stub solver returns the same candidate regardless of active slice.
+        # Five distinct slices therefore must give exactly the same full-batch
+        # quadratic and accepted-loss measurements as the unsplit control.
+        for linesearch in (True, False):
+            control, _, pulls_control, _, _, _, solve = self.run_update(
+                'adamw', fixed=.25, linesearch=linesearch, export=True)
+            split, _, pulls_split, _, _, _, _ = self.run_update(
+                'adamw', fixed=.25, linesearch=linesearch, export=True, splits=5)
+            self.assertEqual(pulls_split, pulls_control)
+            for key, value in control['metrics'].items():
+                if key.startswith('gn_quad/'):
+                    np.testing.assert_allclose(split['metrics'][key], value, atol=1e-6)
+            for key in solve:
+                np.testing.assert_array_equal(split['geometry_captures'][0][2][key], solve[key])
 
     def test_fixed_override_evaluates_actual_accepted_params(self):
         for solver in ('cg', 'adamw'):
