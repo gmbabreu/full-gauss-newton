@@ -1569,7 +1569,7 @@ def main(argv):
             # donate_argnums=(0, 1),
         )
 
-    if FLAGS.log_gn_quadratic and FLAGS.optimizer_type != 'cg':
+    if (FLAGS.log_gn_quadratic or (FLAGS.gauss_newton and FLAGS.log_inner_steps)) and FLAGS.optimizer_type != 'cg':
         sharded_gn_quadratic_metrics = pjit(
             gn_quadratic_metrics,
             in_shardings=(train_state_partition.params, train_state_partition.params,
@@ -1910,6 +1910,7 @@ def main(argv):
         # Every worker owns a W&B run; publish inner scalars to that same run.
         wandb.define_metric('inner_step', hidden=True)
         wandb.define_metric('inner_relative_residual', step_metric='inner_step', hidden=False)
+        wandb.define_metric('inner_quadratic_loss_improvement', step_metric='inner_step')
         wandb.config.update({'training_progress': progress.state_dict()}, allow_val_change=True)
         wandb.config.update({
             'log_time_offset_s': FLAGS.log_time_offset_s,
@@ -2463,6 +2464,7 @@ def main(argv):
                 # ---------------- Existing (non-adaptive) behavior, unchanged math ----------------
                 outer_params_before = train_state.params
                 do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
+                log_inner_quadratic = FLAGS.gauss_newton and FLAGS.log_inner_steps
                 for i in range(FLAGS.inner_loop_iter):
                     if FLAGS.single_batch_inner:
                         batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
@@ -2477,13 +2479,16 @@ def main(argv):
                     is_last_step = jnp.bool_(
                         FLAGS.log_inner_steps or (i + 1) == FLAGS.inner_loop_iter
                     )
-                    if do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter:
+                    if log_inner_quadratic or (do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter):
                         gn_quadratic_rng = sharded_rng
                     inner_state, sharded_rng, metrics = sharded_train_step(
                         inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd, is_last_step
                     )
                     if (i + 1) == 1 or (i + 1) % 100 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
+                    if log_inner_quadratic:
+                        inner_quad = sharded_gn_quadratic_metrics(
+                            train_state.params, inner_state.params, gn_quadratic_rng, batch)
                     if FLAGS.log_inner_steps:
                         if i == 0 or (i + 1) % 10 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                             wandb.log({
@@ -2491,6 +2496,13 @@ def main(argv):
                                 'inner_relative_residual': float(metrics['relative_residual']),
                             }, commit=True)
                         log_metrics = {"inner_step": step*FLAGS.inner_loop_iter + i}
+                        if log_inner_quadratic:
+                            log_metrics['inner_quadratic_loss_improvement'] = float(
+                                inner_quad['gn_quad/loss_improvement'])
+                            wandb.log({
+                                'inner_step': log_metrics['inner_step'],
+                                'inner_quadratic_loss_improvement': log_metrics['inner_quadratic_loss_improvement'],
+                            }, commit=True)
                         log_metrics['inner_loss'] = metrics['linear_model_loss']
                         log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
                         log_metrics['inner_relative_residual'] = metrics['relative_residual']
@@ -2503,8 +2515,10 @@ def main(argv):
                         ema = jax.tree_util.tree_map(lambda x, y: alpha*x + (1-alpha)*y, ema, inner_state.params)
 
                 if do_gn_quadratic:
-                    metrics.update(sharded_gn_quadratic_metrics(
-                        train_state.params, inner_state.params, gn_quadratic_rng, batch))
+                    if not log_inner_quadratic:
+                        inner_quad = sharded_gn_quadratic_metrics(
+                            train_state.params, inner_state.params, gn_quadratic_rng, batch)
+                    metrics.update(inner_quad)
 
                 if FLAGS.export_update_geometry and not geometry_exported:
                     geometry_capture = capture_update_geometry(
