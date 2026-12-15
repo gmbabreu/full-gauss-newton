@@ -46,6 +46,16 @@ class OptimizerFactory(object):
             optimizer, optimizer_info = PalmOptimizerFactory.get_optimizer(
                 config.palm_optimizer, weight_decay_mask
             )
+        elif config.type == 'sgd':
+            # Share first-order LR, clipping and decay flags with the Adam preset.
+            cfg = config.adamw_optimizer
+            schedule = AdamWOptimizerFactory.learning_rate_schedule(cfg)
+            optimizer = optax.chain(
+                optax.clip_by_global_norm(cfg.clip_gradient),
+                optax.add_decayed_weights(cfg.weight_decay, mask=weight_decay_mask),
+                optax.sgd(learning_rate=schedule),
+            )
+            optimizer_info = dict(learning_rate_schedule=schedule)
         elif config.type == 'adamw':
             optimizer, optimizer_info = AdamWOptimizerFactory.get_optimizer(
                 config.adamw_optimizer, weight_decay_mask
@@ -415,25 +425,8 @@ class AdamWOptimizerFactory(object):
     def get_optimizer(cls, config, weight_decay_mask=None):
         config = cls.get_default_config(config)
 
-        if config.lr_sched == 'cosine':
-            learning_rate_schedule = optax.warmup_cosine_decay_schedule(
-                init_value=config.init_lr,
-                peak_value=config.lr,
-                warmup_steps=config.lr_warmup_steps,
-                decay_steps=config.lr_decay_steps,
-                end_value=config.end_lr,
-            )
-        elif config.lr_sched == 'constant_with_warmup' and config.lr_warmup_steps > 0:
-            learning_rate_schedule = optax.warmup_constant_schedule(
-                init_value=config.init_lr,
-                peak_value=config.lr,
-                warmup_steps=config.lr_warmup_steps,
-            )
-        elif config.lr_sched == 'constant' or (config.lr_sched == 'constant_with_warmup' and config.lr_warmup_steps == 0):
-            learning_rate_schedule = optax.constant_schedule(config.lr)
-        else:
-            raise ValueError(f'Unknown inner loop schedule: {config.lr_sched}')
-        
+        learning_rate_schedule = cls.learning_rate_schedule(config)
+
         optimizer_info = dict(
             learning_rate_schedule=learning_rate_schedule,
         )
@@ -469,6 +462,28 @@ class AdamWOptimizerFactory(object):
             )
 
         return optimizer, optimizer_info
+
+    @staticmethod
+    def learning_rate_schedule(config):
+        if config.lr_sched == 'cosine':
+            learning_rate_schedule = optax.warmup_cosine_decay_schedule(
+                init_value=config.init_lr,
+                peak_value=config.lr,
+                warmup_steps=config.lr_warmup_steps,
+                decay_steps=config.lr_decay_steps,
+                end_value=config.end_lr,
+            )
+        elif config.lr_sched == 'constant_with_warmup' and config.lr_warmup_steps > 0:
+            learning_rate_schedule = optax.warmup_constant_schedule(
+                init_value=config.init_lr,
+                peak_value=config.lr,
+                warmup_steps=config.lr_warmup_steps,
+            )
+        elif config.lr_sched == 'constant' or (config.lr_sched == 'constant_with_warmup' and config.lr_warmup_steps == 0):
+            learning_rate_schedule = optax.constant_schedule(config.lr)
+        else:
+            raise ValueError(f'Unknown inner loop schedule: {config.lr_sched}')
+        return learning_rate_schedule
 
 
 class OptaxScheduledWeightDecayState(NamedTuple):
