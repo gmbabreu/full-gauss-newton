@@ -1,7 +1,5 @@
 """Exercise the trainer's host logging blocks without importing JAX or TPU code."""
 import ast
-from contextlib import redirect_stdout
-import io
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -31,47 +29,43 @@ def execute(nodes, namespace):
 def emit(wandb, *, rank=0, enabled=True, count=25, outer_steps=(0, 1)):
     setup, block = logging_blocks()
     namespace = dict(
-        wandb=wandb, jax=SimpleNamespace(process_index=lambda: rank),
+        wandb=wandb, jax=SimpleNamespace(process_index=lambda: rank, device_get=lambda x: x),
+        log_inner_quadratic=True, inner_quad={'gn_quad/loss_improvement': 0.125},
         FLAGS=SimpleNamespace(log_inner_steps=enabled, inner_loop_iter=count),
         metrics=dict(relative_residual=0.25, linear_model_loss=1.0,
                      gradient_norm=0.1, param_norm=2.0, gpu_memory=0,
-                     learning_rate=0.01), defer_wandb=Mock(),
+                     learning_rate=0.01),
     )
     execute(setup, namespace)
-    output = io.StringIO()
-    with redirect_stdout(output):
-        for step in outer_steps:
-            for i in range(count):
-                namespace.update(step=step, i=i)
-                execute([block], namespace)
-    return output.getvalue(), namespace['defer_wandb']
+    for step in outer_steps:
+        for i in range(count):
+            namespace.update(step=step, i=i)
+            execute([block], namespace)
+    return [call.args[0] for call in wandb.log.call_args_list]
 
 
 class InnerResidualLoggingTest(unittest.TestCase):
-    def test_residual_prints_share_scalar_cadence_and_keep_deferred_logging(self):
-        for count in (1, 25, 50):
-            with self.subTest(count=count):
-                wandb = Mock()
-                output, deferred = emit(wandb, count=count, outer_steps=(0,))
-                expected = sorted({0, count - 1, *range(9, count, 10)})
-                self.assertEqual(output.splitlines(), [
-                    f'inner_step={i} relative_residual=2.500000e-01' for i in expected])
-                self.assertEqual(
-                    [c.args[0]['inner_step'] for c in wandb.log.call_args_list], expected)
-                self.assertEqual(
-                    [c.args[0]['inner_step'] for c in deferred.call_args_list],
-                    list(range(count)))
+    def test_loss_and_improvement_share_one_row_per_inner_step(self):
+        wandb = Mock()
+        rows = emit(wandb)
+        self.assertEqual([row['inner_step'] for row in rows], list(range(50)))
+        for row in rows:
+            self.assertEqual(row['inner_loss'], 1.0)
+            self.assertEqual(row['inner_quadratic_loss_improvement'], 0.125)
+        for name in ('inner_loss', 'inner_quadratic_loss_improvement'):
+            wandb.define_metric.assert_any_call(name, step_metric='inner_step')
 
     def test_each_workers_existing_run_receives_the_complete_scalar_trajectory(self):
         for rank in (0, 1, 3):
             with self.subTest(rank=rank):
                 wandb = Mock()
-                emit(wandb, rank=rank)
+                rows = emit(wandb, rank=rank)
                 self.assertEqual(
-                    [call.args[0]['inner_step'] for call in wandb.log.call_args_list],
+                    [row['inner_step'] for row in rows if 'inner_relative_residual' in row],
                     [0, 9, 19, 24, 25, 34, 44, 49])
                 for call in wandb.log.call_args_list:
-                    self.assertEqual(call.args[0]['inner_relative_residual'], 0.25)
+                    if 'inner_relative_residual' in call.args[0]:
+                        self.assertEqual(call.args[0]['inner_relative_residual'], 0.25)
                     self.assertEqual(call.kwargs, {'commit': True})
                 wandb.define_metric.assert_any_call('inner_step', hidden=True)
                 wandb.define_metric.assert_any_call(
@@ -89,9 +83,9 @@ class InnerResidualLoggingTest(unittest.TestCase):
 
     def test_thousand_iterations_include_initial_point_and_every_tenth_iteration(self):
         wandb = Mock()
-        emit(wandb, count=1000, outer_steps=(4,))
+        rows = emit(wandb, count=1000, outer_steps=(4,))
         self.assertEqual(
-            [c.args[0]['inner_step'] for c in wandb.log.call_args_list],
+            [row['inner_step'] for row in rows if 'inner_relative_residual' in row],
             [4000] + list(range(4009, 5000, 10)))
 
 

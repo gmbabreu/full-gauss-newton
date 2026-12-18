@@ -19,9 +19,11 @@ following options are available for configuring the `WandBLogger` module:
 For more information about the logger configuration, please refer to the
 [MLXU](https://github.com/young-geng/mlxu) library.
 
-## GN inner residual plots
+## GN inner plots
 
 For nonadaptive SGD, Adam, or Muon GN solves, enable `--log_inner_steps=True`.
+W&B logs `inner_loss` (before the update) and `inner_quadratic_loss_improvement`
+(after the update) against `inner_step` every iteration.
 The trainer logs numeric `inner_relative_residual` scalars directly to W&B at
 the initial iterate, every tenth inner iteration, and the final iteration.
 In a regular line panel, use Y=`inner_relative_residual`, X=`inner_step`.
@@ -33,8 +35,7 @@ The x-axis is `outer_step * inner_loop_iter + i` and continues across outer
 solves. Residuals describe the pre-update iterate: with 1000 inner iterations,
 the logged indices in the first solve are 0, 9, 19, ..., 999. A new quadratic
 problem starts at each outer step, so jumps at solve boundaries are expected.
-The post-1000th-update residual is not separately evaluated. Console output
-and the deferred `inner_diagnostics` table still contain every inner iteration.
+The post-1000th-update residual is not separately evaluated.
 Outer training metrics retain their `total_tokens` axis.
 
 This change takes effect in a newly started Python process. Updating a checkout

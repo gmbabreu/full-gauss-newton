@@ -1911,6 +1911,11 @@ def main(argv):
         wandb.define_metric('inner_step', hidden=True)
         wandb.define_metric('inner_relative_residual', step_metric='inner_step', hidden=False)
         wandb.define_metric('inner_quadratic_loss_improvement', step_metric='inner_step')
+        wandb.define_metric('inner_loss', step_metric='inner_step')
+        wandb.define_metric('inner_gradient_norm', step_metric='inner_step')
+        wandb.define_metric('inner_param_norm', step_metric='inner_step')
+        wandb.define_metric('inner_gpu_memory', step_metric='inner_step')
+        wandb.define_metric('inner_learning_rate', step_metric='inner_step')
         wandb.config.update({'training_progress': progress.state_dict()}, allow_val_change=True)
         wandb.config.update({
             'log_time_offset_s': FLAGS.log_time_offset_s,
@@ -2089,17 +2094,12 @@ def main(argv):
                 )
             actual_solve_batch_size = None
             pending_record = {}
-            inner_diagnostic_rows = []
             do_condition = should_run_condition_diagnostics(
                 FLAGS.condition_log, step, start_step, FLAGS.condition_every)
             condition_batch = None
 
             def defer_wandb(values, *args, **kwargs):
-                values = jax.device_get(values)
-                if 'inner_step' in values:
-                    inner_diagnostic_rows.append(dict(values))
-                else:
-                    pending_record.update(values)
+                pending_record.update(jax.device_get(values))
 
             print("step", step, "param norm", global_norm(train_state.params), flush=True)
 
@@ -2490,26 +2490,18 @@ def main(argv):
                         inner_quad = sharded_gn_quadratic_metrics(
                             train_state.params, inner_state.params, gn_quadratic_rng, batch)
                     if FLAGS.log_inner_steps:
+                        log_metrics = {'inner_step': step * FLAGS.inner_loop_iter + i}
                         if i == 0 or (i + 1) % 10 == 0 or (i + 1) == FLAGS.inner_loop_iter:
-                            wandb.log({
-                                'inner_step': step * FLAGS.inner_loop_iter + i,
-                                'inner_relative_residual': float(metrics['relative_residual']),
-                            }, commit=True)
-                        log_metrics = {"inner_step": step*FLAGS.inner_loop_iter + i}
+                            log_metrics['inner_relative_residual'] = float(metrics['relative_residual'])
                         if log_inner_quadratic:
                             log_metrics['inner_quadratic_loss_improvement'] = float(
                                 inner_quad['gn_quad/loss_improvement'])
-                            wandb.log({
-                                'inner_step': log_metrics['inner_step'],
-                                'inner_quadratic_loss_improvement': log_metrics['inner_quadratic_loss_improvement'],
-                            }, commit=True)
-                        log_metrics['inner_loss'] = metrics['linear_model_loss']
+                        log_metrics['inner_loss'] = float(metrics['linear_model_loss'])
                         log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
-                        log_metrics['inner_relative_residual'] = metrics['relative_residual']
                         log_metrics['inner_param_norm'] = metrics['param_norm']
                         log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
                         log_metrics['inner_learning_rate'] = metrics['learning_rate']
-                        defer_wandb(log_metrics)
+                        wandb.log(jax.device_get(log_metrics), commit=True)
                     if FLAGS.weight_average and not FLAGS.linesearch:
                         alpha = FLAGS.weight_average_decay
                         ema = jax.tree_util.tree_map(lambda x, y: alpha*x + (1-alpha)*y, ema, inner_state.params)
@@ -2741,9 +2733,6 @@ def main(argv):
                 log_metrics.update(pending_record)
                 log_metrics.update(timing.metrics())
                 log_metrics = progress.record(step, **log_metrics)
-                if inner_diagnostic_rows:
-                    log_metrics['inner_diagnostics'] = wandb.Table(
-                        data=[[row] for row in inner_diagnostic_rows], columns=['metrics'])
                 # Evaluation has consumed RNG; commit CG state before publishing the row.
                 if FLAGS.optimizer_type == 'cg' and (
                         (FLAGS.save_model_freq > 0 and (step + 1) % FLAGS.save_model_freq == 0)
