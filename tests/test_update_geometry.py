@@ -306,7 +306,7 @@ def test_export_restrictions(override):
                                  'fcm_min_ratio', 'fcm_max_ratio'])
 def test_zero_dropout_required_even_when_quadratic_logging_disabled(field):
     guard = next(node for node in ast.walk(function('main')) if isinstance(node, ast.If)
-                 and ast.unparse(node.test) == 'FLAGS.log_gn_quadratic or FLAGS.export_update_geometry')
+                 and ast.unparse(node.test).startswith('FLAGS.log_gn_quadratic or FLAGS.export_update_geometry'))
     with pytest.raises(ValueError, match='zero dropout and FCM'):
         execute([guard], dict(FLAGS=NS(log_gn_quadratic=False, export_update_geometry=True),
                               llama_config=NS(**{field: .1})))

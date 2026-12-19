@@ -126,7 +126,7 @@ class SerializationTests(unittest.TestCase):
         data = loader()
         progress = TrainingProgress()
         namespace = dict(FLAGS=NS(train_batch_growth_interval=1), dataset_object=data,
-                         dataset=iter(data), solve_batch_size=3, progress=progress)
+                         dataset=iter(data), solve_batch_size=3, progress=progress, replay_ls=None)
         pull = trainer_function('pull_training_batch', namespace, {'actual_solve_batch_size': None})
         solve, _ = pull('solve')
         search, _ = pull('linesearch')

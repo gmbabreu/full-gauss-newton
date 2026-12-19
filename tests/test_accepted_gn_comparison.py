@@ -27,7 +27,11 @@ def execute(nodes, namespace, *, loop=False):
         nodes = [ast.For(target=ast.Name(id='_once', ctx=ast.Store()),
                          iter=ast.Tuple(elts=[ast.Constant(0)], ctx=ast.Load()),
                          body=nodes, orelse=[])]
-    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
+    class BindState(ast.NodeTransformer):
+        def visit_Nonlocal(self, node):
+            return ast.copy_location(ast.Global(names=node.names), node)
+    module = BindState().visit(ast.Module(body=nodes, type_ignores=[]))
+    exec(compile(ast.fix_missing_locations(module),
                  str(TRAINER), 'exec'), namespace)
 
 
@@ -61,7 +65,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             cg_interpolation_lambda=1., cg_lambda_batch_denominator=0,
             cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=armijo,
             armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=7,
-            ls_eval_batches=2)
+            ls_eval_batches=2, ls_reuse_lag=0)
         if restricted:
             setattr(flags, *restricted)
         # Paired targets, unequal sequence mask lengths, and one all-masked row.
@@ -117,7 +121,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return ls[(len(pulls) - 1) % len(ls)], {}
 
         # Use the actual source's local helpers and scheduling gates.
-        ns.update(microbatched_loss_fn=counted_loss,
+        ns.update(microbatched_loss_fn=counted_loss, ls_reused_tokens=0,
                   geometry_exported=exported,
                   geometry_captures=captures,
                   capture_update_geometry=lambda *args: captures.append(args),
