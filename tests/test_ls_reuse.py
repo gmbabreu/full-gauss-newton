@@ -88,7 +88,7 @@ class ReuseTests(unittest.TestCase):
         validate = trainer_functions()['validate_ls_reuse']
         def config():
             return NS(ls_reuse_lag=100, optimizer_type='adamw', gauss_newton=True,
-                      single_batch_inner=True, adaptive_inner_loop=False, linesearch=True,
+                      single_batch_inner=True, linesearch=True,
                       ls_eval_batches=1, train_batch_growth_interval=0,
                       train_dataset=NS(type='huggingface', huggingface_dataset=NS(pretokenized_dataset_dir='')),
                       load_dataset_state='', cg_resume_state='', save_model_freq=0, save_milestone_freq=0)
@@ -96,7 +96,7 @@ class ReuseTests(unittest.TestCase):
         validate(NS(ls_reuse_lag=0))  # Legacy mode has no new restrictions.
         for key, value in [('ls_reuse_lag', -1), ('optimizer_type', 'cg'),
                            ('gauss_newton', False), ('single_batch_inner', False),
-                           ('adaptive_inner_loop', True), ('linesearch', False),
+                           ('linesearch', False),
                            ('ls_eval_batches', 2), ('train_batch_growth_interval', 1),
                            ('load_dataset_state', 'state'), ('cg_resume_state', 'state'),
                            ('save_model_freq', 1), ('save_milestone_freq', 1)]:

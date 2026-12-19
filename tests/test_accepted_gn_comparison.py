@@ -154,7 +154,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             warnings.simplefilter('always')
             execute(main.body[gate_index:gate_index + 2] + [schedule], ns)
             execute([function('run_linesearch'), function('pull_ls_batches_and_baseline')], ns)
-            execute(branch.body if solver == 'cg' else branch.orelse[0].orelse, ns, loop=True)
+            execute(branch.body if solver == 'cg' else branch.orelse, ns, loop=True)
         return ns, evaluations, pulls, records, caught, loss, solve
 
     def test_accepted_scale_and_actual_losses_reuse_candidate(self):

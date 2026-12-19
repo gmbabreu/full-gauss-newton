@@ -188,6 +188,16 @@ class PresetTests(unittest.TestCase):
                     else:
                         self.assertIn(key, top)
 
+    def test_retired_gn_flags_do_not_change_baseline_config(self):
+        with self.assertRaisesRegex(ValueError, 'adaptive_inner_loop'):
+            experiment.resolve('gn_adam', ['--adaptive_inner_loop=True'])
+        plan = experiment.resolve('gn_adam', [
+            '--adaptive_inner_loop=False', '--parameter_wd=1', '--armijo_alpha=2'])
+        for key in ('adaptive_inner_loop', 'parameter_wd', 'armijo_alpha',
+                    'load_llama_config', 'update_llama_config'):
+            self.assertNotIn(key, plan['flags'])
+        self.assertIn('load_llama_config', experiment.resolve('adam', [])['flags'])
+
     def test_overrides_preserve_text_and_last_wins(self):
         values = ['--inner_loop_iter=7', '--inner_loop_iter=100', '--notes=a b=c&d "q" $(touch /tmp/nope)',
                   '--load_dataset_state=', '--llama.initializer_range=2', '--linesearch=False']

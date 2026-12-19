@@ -39,11 +39,8 @@ python sweep_launcher.py \
     --eval_freq=10 \
     --eval_steps=100 \
     --inner_loop_iter=122 \
-    --gradient_accumulation_steps=1 \
     --save_model_freq=1 \
     --save_milestone_freq=0 \
-    --load_llama_config='' \
-    --update_llama_config='' \
     --llama.base_model='45M' \
     --llama.initializer_range=1.0 \
     --load_dataset_state='' \
@@ -53,7 +50,6 @@ python sweep_launcher.py \
     --global_warmup=0 \
     --inner_loop_warmup=0 \
     --inner_loop_wd=0 \
-    --parameter_wd=0 \
     --optimizer_wd=0.001 \
     --inner_b1=0.9 \
     --inner_b2=0.999 \
