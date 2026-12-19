@@ -56,6 +56,12 @@ def resolve(preset, overrides):
                     'redo_gn', 'log_all_worker', 'ls_lambdas', 'armijo_alpha',
                     'load_llama_config', 'update_llama_config'):
             flags.pop(key, None)
+        if (str(flags.get('gauss_newton', False)).lower() in ('true', '1')
+                and flags.get('optimizer_type') != 'cg'):
+            flags.pop('inner_loop_wd', None)
+        elif spec.get('inner_adam'):
+            # Preserve the prior default for the legacy prox-linear/CG route.
+            flags.setdefault('inner_loop_wd', 0.01)
     uses_shared_warmup = (
         flags['llama.base_model'] == '150M' and flags['load_checkpoint'] == WARMUP_150M
         and not flags.get('cg_resume_state') and not flags.get('load_dataset_state')

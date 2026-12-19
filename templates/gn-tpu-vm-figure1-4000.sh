@@ -44,7 +44,6 @@ python sweep_launcher.py \
   --inner_loop_lr=0.01 \
   --global_warmup=0 \
   --inner_loop_warmup=0 \
-  --inner_loop_wd=0 \
   --optimizer_wd=0.001 \
   --inner_b1=0.9 \
   --inner_b2=0.999 \

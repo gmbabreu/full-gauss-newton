@@ -92,7 +92,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     jax_distributed=JaxDistributedConfig.get_default_config(),
     lr_sched='cosine',
     inner_loop_lr=0.001,
-    inner_loop_wd=0.0,
+    inner_loop_wd=0.0,  # Legacy prox-linear/CG configuration only.
     gn_damping_mu=0.0,  # Isotropic damping for iterative GN inner solvers.
     end_lr=0.0,
     global_warmup=0.2,
@@ -635,6 +635,9 @@ def main(argv):
     output_dir = os.path.join(FLAGS.output_dir, FLAGS.experiment_id)
     variant = mlxu.get_user_flags(FLAGS, FLAGS_DEF)
     flags_config_dict = mlxu.user_flags_to_config_dict(FLAGS, FLAGS_DEF)
+    if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+        variant.pop('inner_loop_wd', None)
+        del flags_config_dict['inner_loop_wd']
 
     cg_metadata = None
     cg_generation = -1
@@ -1018,7 +1021,7 @@ def main(argv):
         return train_state, rng_generator(), metrics
 
 
-    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step):
+    def train_step_gauss_newton(train_state, params0, rng, batch, is_last_step):
         rng_generator = JaxRNG(rng)
         batch = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
 
@@ -1032,8 +1035,8 @@ def main(argv):
             return out.logits                    # [B, ..., vocab]
 
         def scalar_loss_on_logits(logits):
-            loss, _ = cross_entropy_loss_and_accuracy_with_weight_decay(
-                logits, batch['target_tokens'], train_state.params, params0, batch['loss_masks'], weight_decay=wd
+            loss, _ = cross_entropy_loss_and_accuracy(
+                logits, batch['target_tokens'], batch['loss_masks']
             )
             return loss
 
@@ -1082,9 +1085,8 @@ def main(argv):
                 lambda p, mb: model.apply(
                     p, mb['input_tokens'], deterministic=False,
                     rngs=model_rngs).logits,
-                lambda z, mb: cross_entropy_loss_and_accuracy_with_weight_decay(
-                    z, mb['target_tokens'], train_state.params, params0,
-                    mb['loss_masks'], weight_decay=wd)[0],
+                lambda z, mb: cross_entropy_loss_and_accuracy(
+                    z, mb['target_tokens'], mb['loss_masks'])[0],
                 is_last_step)
             accuracy = 0
             b_norm = global_norm(base)
@@ -1537,7 +1539,7 @@ def main(argv):
     if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
         sharded_train_step = pjit(
             train_step_gauss_newton,
-            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS(), PS()),
+            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS()),
             out_shardings=(train_state_partition, PS(), PS()),
             # donate_argnums=(0, 1),
         )
@@ -1631,7 +1633,7 @@ def main(argv):
             commit = None
         solver_keys = (
             'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_loop_wd', 'inner_sgd_momentum', 'inner_b1', 'inner_b2',
+            'inner_sgd_momentum', 'inner_b1', 'inner_b2',
             'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
             'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
             'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
@@ -1640,6 +1642,8 @@ def main(argv):
             'seed', 'linesearch', 'fixed_step_size', 'ls_range',
             'armijo_linesearch', 'armijo_beta', 'armijo_init_step')
         solver_config = flags_config_dict.to_dict()
+        if 'inner_loop_wd' in solver_config and FLAGS.optimizer_type == 'cg':
+            solver_keys += ('inner_loop_wd',)
         return dict(
             format_version=update_geometry.FORMAT_VERSION,
             checkpoint_uri=init_checkpoint_path, repository_commit=commit,
@@ -2354,9 +2358,14 @@ def main(argv):
                     )
                     if log_inner_quadratic or (do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter):
                         gn_quadratic_rng = sharded_rng
-                    inner_state, sharded_rng, metrics = sharded_train_step(
-                        inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd, is_last_step
-                    )
+                    if FLAGS.gauss_newton:
+                        inner_state, sharded_rng, metrics = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, is_last_step
+                        )
+                    else:
+                        inner_state, sharded_rng, metrics = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd
+                        )
                     if (i + 1) == 1 or (i + 1) % 100 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
                     if log_inner_quadratic:

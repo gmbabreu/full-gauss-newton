@@ -198,6 +198,15 @@ class PresetTests(unittest.TestCase):
             self.assertNotIn(key, plan['flags'])
         self.assertIn('load_llama_config', experiment.resolve('adam', [])['flags'])
 
+    def test_inner_weight_decay_is_only_retained_by_legacy_routes(self):
+        for preset in ('gn_adam', 'gn_muon', 'gn_rmsprop', 'gn_sgd'):
+            plan = experiment.resolve(preset, ['--inner_loop_wd=0.01'])
+            self.assertNotIn('inner_loop_wd', plan['flags'])
+        legacy = experiment.resolve('gn_adam', ['--gauss_newton=False'])
+        self.assertEqual(legacy['flags']['inner_loop_wd'], 0.01)
+        cg = experiment.resolve('pcg_jacobi', ['--inner_loop_wd=0.01'])
+        self.assertEqual(cg['flags']['inner_loop_wd'], '0.01')
+
     def test_overrides_preserve_text_and_last_wins(self):
         values = ['--inner_loop_iter=7', '--inner_loop_iter=100', '--notes=a b=c&d "q" $(touch /tmp/nope)',
                   '--load_dataset_state=', '--llama.initializer_range=2', '--linesearch=False']

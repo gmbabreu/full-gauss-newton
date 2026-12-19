@@ -113,7 +113,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return (candidate, m + 1, v + 2, x + 3, count + 1,
                     jax.random.split(rng)[0], quadratic(base, candidate, rng, batch))
 
-        def gn_solver(state, base, rng, batch, wd, last):
+        def gn_solver(state, base, rng, batch, last):
             return state.replace(params=candidate, opt_state=9), jax.random.split(rng)[0], {}
 
         def pull(kind):
