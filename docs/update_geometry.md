@@ -25,7 +25,6 @@ These existing flags must have the following values (append overrides if needed)
 
 ```bash
 --single_batch_inner=True \
---adaptive_inner_loop=False \
 --normalize_step=False \
 --outer_momentum_beta=0 \
 --outer_weight_decay=0 \

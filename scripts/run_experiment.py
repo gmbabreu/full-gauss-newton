@@ -48,6 +48,20 @@ def resolve(preset, overrides):
         if explicit['train_dataset_batch_size'] != explicit[BATCH]:
             raise ValueError('Conflicting explicit training batch sizes')
     flags.update(explicit)
+    if spec['program'] == 'EasyLM.models.llama.llama_train_gn':
+        adaptive = flags.pop('adaptive_inner_loop', False)
+        if str(adaptive).lower() not in ('false', '0'):
+            raise ValueError('adaptive_inner_loop=True was retired; use a fixed inner_loop_iter')
+        for key in ('gradient_accumulation_steps', 'parameter_wd', 'outer_loop_method',
+                    'redo_gn', 'log_all_worker', 'ls_lambdas', 'armijo_alpha',
+                    'load_llama_config', 'update_llama_config'):
+            flags.pop(key, None)
+        if (str(flags.get('gauss_newton', False)).lower() in ('true', '1')
+                and flags.get('optimizer_type') != 'cg'):
+            flags.pop('inner_loop_wd', None)
+        elif spec.get('inner_adam'):
+            # Preserve the prior default for the legacy prox-linear/CG route.
+            flags.setdefault('inner_loop_wd', 0.01)
     uses_shared_warmup = (
         flags['llama.base_model'] == '150M' and flags['load_checkpoint'] == WARMUP_150M
         and not flags.get('cg_resume_state') and not flags.get('load_dataset_state')

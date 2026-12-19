@@ -3,17 +3,14 @@ import math
 import numbers
 import warnings
 import json
-from functools import partial
 from collections import deque
 
-from google.cloud import storage
 
 from tqdm import tqdm, trange
 import numpy as np
 import mlxu
 import subprocess as sp
 
-import timeit
 import os
 import wandb
 from libtpu.sdk import monitoring as tpu_monitoring
@@ -25,7 +22,6 @@ from jax import linearize, linear_transpose
 from jax.experimental import multihost_utils
 from jax.experimental.pjit import pjit
 from jax.sharding import PartitionSpec as PS
-from flax.training.train_state import TrainState
 from transformers import AutoTokenizer
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.scipy.sparse.linalg import cg
@@ -64,8 +60,6 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     param_dtype='fp32',
     total_steps=10000,
     schedule_steps=0,  # Planned outer-step horizon; 0 inherits total_steps.
-    load_llama_config='',
-    update_llama_config='',
     load_checkpoint='',
     cg_resume_state='',  # Internal: complete CG bundle selected by the launcher.
     load_dataset_state='',
@@ -83,7 +77,6 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     save_milestone_freq=0,
     eval_freq=0,
     eval_steps=0,
-    gradient_accumulation_steps=1,   # Dead flag
     inner_loop_iter=100,
     tokenizer='openlm-research/open_llama_3b_v2',
     train_dataset_batch_size=8,
@@ -96,12 +89,10 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     checkpointer=StreamingCheckpointer.get_default_config(),
     llama=LLaMAConfigurator.get_default_config(),
     # logger=mlxu.WandBLogger.get_default_config(),
-    log_all_worker=False,
     jax_distributed=JaxDistributedConfig.get_default_config(),
-    outer_loop_method='replace',
     lr_sched='cosine',
     inner_loop_lr=0.001,
-    inner_loop_wd=0.0,
+    inner_loop_wd=0.0,  # Legacy prox-linear/CG configuration only.
     gn_damping_mu=0.0,  # Isotropic damping for iterative GN inner solvers.
     end_lr=0.0,
     global_warmup=0.2,
@@ -114,7 +105,6 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     inner_clip_gradient=0.0,
     optimizer_wd=0.0,
     outer_weight_decay=0.0,  # fractional outer shrink; independent of line search
-    parameter_wd=0.0,  # Dead flag
 
     wandb_run_id='',
     start_tokens=0,
@@ -138,19 +128,15 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     ls_range=5,
     normalize_step=False,
     single_batch_inner=False,
-    ls_lambdas='',
     fixed_step_size=0.0,
     ls_reuse_lag=0,  # 0: fresh data; positive: reuse past solve batches.
     ls_eval_batches=0,  # 0 means: default to inner_loop_iter
     outer_momentum_beta=0.0,
     armijo_linesearch=False,
-    adaptive_inner_loop=False,
-    armijo_alpha=1,
     armijo_beta=0.5,
     armijo_init_step=1.0,
 
     gauss_newton=False,
-    redo_gn=0,
     reset_start=False,
 
     target_loss=0.0,
@@ -467,9 +453,7 @@ def count_params(params):
         total_count += jnp.prod(jnp.array(param_value.size))
         if not is_embedding_param(param_name[-1].key, param_value):
             non_embedding_count += jnp.prod(jnp.array(param_value.size))
-            print(param_name[-5:], is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        else:
-            print(param_name, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
+
     # print(non_embedding_count)
     return total_count, non_embedding_count
 
@@ -499,7 +483,7 @@ def validate_ls_reuse(config):
         raise ValueError('ls_reuse_lag must be nonnegative')
     if config.ls_reuse_lag and not (
             config.optimizer_type == 'adamw' and config.gauss_newton
-            and config.single_batch_inner and not config.adaptive_inner_loop
+            and config.single_batch_inner
             and config.linesearch and config.ls_eval_batches == 1
             and config.train_batch_growth_interval == 0
             and config.train_dataset.type == 'huggingface'
@@ -515,7 +499,7 @@ def replay_linesearch_iterator(flags, tokenizer):
     if not flags.train_dataset.huggingface_dataset.repeat_first_n_tokens:
         return None
     if (flags.optimizer_type != 'adamw' or not flags.gauss_newton
-            or not flags.single_batch_inner or flags.adaptive_inner_loop
+            or not flags.single_batch_inner
             or flags.train_batch_growth_interval or flags.start_tokens
             or flags.load_dataset_state or flags.cg_resume_state
             or flags.ls_reuse_lag or not flags.linesearch or flags.ls_eval_batches <= 0
@@ -553,7 +537,7 @@ def main(argv):
 
     if FLAGS.export_update_geometry:
         if (not supports_condition_diagnostics(FLAGS.optimizer_type, FLAGS.gauss_newton)
-                or not FLAGS.single_batch_inner or FLAGS.adaptive_inner_loop):
+                or not FLAGS.single_batch_inner):
             raise ValueError('Update geometry requires non-adaptive CG or GN '
                              'with single_batch_inner=True')
         if (FLAGS.normalize_step or FLAGS.outer_momentum_beta != 0.0
@@ -571,7 +555,7 @@ def main(argv):
     if FLAGS.log_gn_quadratic:
         if ((not FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg')
                 or FLAGS.optimizer_type not in ('adamw', 'muon', 'sgd', 'cg')
-                or FLAGS.adaptive_inner_loop or not FLAGS.single_batch_inner):
+                or not FLAGS.single_batch_inner):
             raise ValueError('GN quadratic logging requires non-adaptive '
                              'GN with single_batch_inner=True')
         if FLAGS.inner_loop_iter <= 0 or FLAGS.log_freq <= 0:
@@ -621,7 +605,7 @@ def main(argv):
         raise ValueError("outer_weight_decay must satisfy 0 <= rho < 1")
     if FLAGS.outer_weight_decay and (
         FLAGS.optimizer_type != 'muon' or not FLAGS.gauss_newton
-        or FLAGS.adaptive_inner_loop or FLAGS.weight_average
+        or FLAGS.weight_average
     ):
         raise ValueError("outer decay requires non-adaptive Muon-GN and weight_average=False")
     if FLAGS.train_batch_growth_interval < 0:
@@ -651,6 +635,9 @@ def main(argv):
     output_dir = os.path.join(FLAGS.output_dir, FLAGS.experiment_id)
     variant = mlxu.get_user_flags(FLAGS, FLAGS_DEF)
     flags_config_dict = mlxu.user_flags_to_config_dict(FLAGS, FLAGS_DEF)
+    if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+        variant.pop('inner_loop_wd', None)
+        del flags_config_dict['inner_loop_wd']
 
     cg_metadata = None
     cg_generation = -1
@@ -930,7 +917,7 @@ def main(argv):
             def create_param_selector(params):
                 """
                 Return a pytree (same structure as params) whose leaves are strings
-                ('adamw' or 'muon'), AND print out the name of each parameter and its assignment.
+                ('adamw' or 'muon').
                 """
                 # 1) Flatten the nested param dict so we get name tuples -> arrays
                 flat_params = flatten_dict(params, sep='.')
@@ -955,10 +942,7 @@ def main(argv):
                 return selector_tree
 
         
-            def param_selector(params):
-                return create_param_selector(params)
-            
-            optimizer = optax.multi_transform(transform_dict, param_selector)
+            optimizer = optax.multi_transform(transform_dict, create_param_selector)
         elif optimizer_type == 'sgd':
             if grad_clip:
                 raise ValueError(
@@ -1037,7 +1021,7 @@ def main(argv):
         return train_state, rng_generator(), metrics
 
 
-    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step):
+    def train_step_gauss_newton(train_state, params0, rng, batch, is_last_step):
         rng_generator = JaxRNG(rng)
         batch = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
 
@@ -1051,8 +1035,8 @@ def main(argv):
             return out.logits                    # [B, ..., vocab]
 
         def scalar_loss_on_logits(logits):
-            loss, _ = cross_entropy_loss_and_accuracy_with_weight_decay(
-                logits, batch['target_tokens'], train_state.params, params0, batch['loss_masks'], weight_decay=wd
+            loss, _ = cross_entropy_loss_and_accuracy(
+                logits, batch['target_tokens'], batch['loss_masks']
             )
             return loss
 
@@ -1101,9 +1085,8 @@ def main(argv):
                 lambda p, mb: model.apply(
                     p, mb['input_tokens'], deterministic=False,
                     rngs=model_rngs).logits,
-                lambda z, mb: cross_entropy_loss_and_accuracy_with_weight_decay(
-                    z, mb['target_tokens'], train_state.params, params0,
-                    mb['loss_masks'], weight_decay=wd)[0],
+                lambda z, mb: cross_entropy_loss_and_accuracy(
+                    z, mb['target_tokens'], mb['loss_masks'])[0],
                 is_last_step)
             accuracy = 0
             b_norm = global_norm(base)
@@ -1556,7 +1539,7 @@ def main(argv):
     if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
         sharded_train_step = pjit(
             train_step_gauss_newton,
-            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS(), PS()),
+            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS()),
             out_shardings=(train_state_partition, PS(), PS()),
             # donate_argnums=(0, 1),
         )
@@ -1650,15 +1633,17 @@ def main(argv):
             commit = None
         solver_keys = (
             'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_loop_wd', 'inner_sgd_momentum', 'inner_b1', 'inner_b2',
+            'inner_sgd_momentum', 'inner_b1', 'inner_b2',
             'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
             'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
             'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
             'cg_tol', 'cg_atol', 'cg_maxiter', 'cg_interpolation_lambda',
             'cg_lambda_batch_denominator', 'cg_lambda_final', 'cg_lambda_ramp_steps',
-            'seed', 'linesearch', 'fixed_step_size', 'ls_range', 'ls_lambdas',
-            'armijo_linesearch', 'armijo_alpha', 'armijo_beta', 'armijo_init_step')
+            'seed', 'linesearch', 'fixed_step_size', 'ls_range',
+            'armijo_linesearch', 'armijo_beta', 'armijo_init_step')
         solver_config = flags_config_dict.to_dict()
+        if 'inner_loop_wd' in solver_config and FLAGS.optimizer_type == 'cg':
+            solver_keys += ('inner_loop_wd',)
         return dict(
             format_version=update_geometry.FORMAT_VERSION,
             checkpoint_uri=init_checkpoint_path, repository_commit=commit,
@@ -1763,11 +1748,6 @@ def main(argv):
         )
     
 
-    def shard_batch(batch, num_devices):
-        # Shard each tensor along the first axis
-        sharded = {k: np.array_split(v, num_devices) for k, v in batch.items()}
-        # Group the shards for each device into a list of dictionaries
-        return [{k: sharded[k][i] for k in batch} for i in range(num_devices)]
 
     
 
@@ -1816,7 +1796,6 @@ def main(argv):
                     print('\tstart tokens:', start_tokens)
 
             if train_state is not None: # do this in both cases
-                opt_state = train_state.opt_state
                 if train_state.warmstart_params:
                     warmstart_params = train_state.warmstart_params
 
@@ -2148,8 +2127,7 @@ def main(argv):
             # Fetch only the solve batch below; no unused advance of the data cursor.
         
             # ------------------------------------------------------------------
-            # Shared helpers, factored out of the original inline linesearch code
-            # so the adaptive and non-adaptive paths use identical math.
+            # Shared line-search helpers for the iterative and CG solvers.
             # ------------------------------------------------------------------
             def run_linesearch(base_params, dir, ls_batches, ls_rngs, init_step=None):
                 losses = []
@@ -2236,7 +2214,6 @@ def main(argv):
             if FLAGS.single_batch_inner:
                 single_batch_, single_dataset_metrics_ = pull_training_batch('solve')
 
-            ADAPTIVE_CHECKPOINTS_ALL = [1, 4, 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536,1792, 2048, 2560]
             if FLAGS.optimizer_type == 'cg':
                 if FLAGS.single_batch_inner:
                     batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
@@ -2361,107 +2338,7 @@ def main(argv):
                         } if FLAGS.outer_momentum_beta > 0.0 else {}),
                     }, step=step)
 
-            elif FLAGS.adaptive_inner_loop and FLAGS.linesearch:
-                # ---------------- Adaptive checkpointed inner-loop search ----------------
-                checkpoint_cap = min(FLAGS.inner_loop_iter, 2560)
-                checkpoints = [c for c in ADAPTIVE_CHECKPOINTS_ALL if c <= checkpoint_cap]
-                if not checkpoints or checkpoints[-1] != checkpoint_cap:
-                    checkpoints.append(checkpoint_cap)
-
-                best_inner_state = None   # full snapshot (params + opt_state) at best checkpoint
-                best_step_size = None
-                best_checkpoint = None
-                prev_best_loss = float('inf')
-                exit_training = False
-
-                i = 0
-                checkpoint_metrics = {}
-                ls_batches, ls_rngs, sharded_rng, baseline_loss, exit_flag = pull_ls_batches_and_baseline(
-                    sharded_rng, train_state.params, dataset
-                )
-                if exit_flag:
-                    exit_training = True
-                    checkpoints = []
-                for checkpoint in checkpoints:
-                    while i < checkpoint:
-                        if FLAGS.single_batch_inner:
-                            batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
-                        else:
-                            batch_, dataset_metrics_ = pull_training_batch('solve')
-                        batch = jax.tree.map(
-                            lambda x: jax.lax.with_sharding_constraint(x, PS(('dp', 'fsdp'))),
-                            batch_
-                        )
-                        if i == 0 and do_condition:
-                            # Retain the first already-fetched Muon solve batch;
-                            # training RNG and cursor are untouched.
-                            condition_batch = batch
-                        # is_last_step deliberately always False here -- see explanation
-                        inner_state, sharded_rng, metrics = sharded_train_step(
-                            inner_state, train_state.params, sharded_rng, batch,
-                            FLAGS.inner_loop_wd, jnp.bool_((i + 1) == checkpoint)
-                        )
-                        i += 1
-                        if i == 1 or i % 100 == 0 or i == checkpoint:
-                            print(f"  inner step {i}/{checkpoint} (adaptive) done", flush=True)
-
-                    checkpoint_metrics[checkpoint] = metrics
-                        # if FLAGS.log_inner_steps:
-                        #     log_metrics = {"inner_step": step*FLAGS.inner_loop_iter + i}
-                        #     log_metrics['inner_loss'] = metrics['linear_model_loss']
-                        #     log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
-                        #     log_metrics['inner_param_norm'] = metrics['param_norm']
-                        #     log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
-                        #     log_metrics['inner_learning_rate'] = metrics['learning_rate']
-                        #     defer_wandb(log_metrics)
-
-                    dir = jax.tree_util.tree_map(lambda x, y: x - y, inner_state.params, train_state.params)
-                    if FLAGS.normalize_step:
-                        dir_norm_val = global_norm(dir)
-                        dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
-
-                    init_step = float(2.0 / jnp.sqrt(float(checkpoint)))
-                    step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs, init_step=init_step)
-                    step_size = float(jax.device_get(step_size))
-                    ckpt_best_loss = min(l for _, l in losses)
-                    print(f"checkpoint={checkpoint} loss={ckpt_best_loss:.6f} step_size={step_size:.6f}", flush=True)
-
-                    if ckpt_best_loss >= prev_best_loss:
-                        break  # no improvement -- keep the previous checkpoint's snapshot
-                    prev_best_loss = ckpt_best_loss
-                    best_inner_state = jax.device_get(inner_state)       # full pytree: params + opt_state
-                    best_step_size = step_size
-                    best_checkpoint = checkpoint
-
-                if exit_training:
-                    jax.block_until_ready((train_state, inner_state, sharded_rng))
-                    timing.stop_train_interval(completed_update=False)
-                    condition_batch = None
-                    break  # dataset exhausted; end training, same as the non-adaptive path
-
-                dir = jax.tree_util.tree_map(lambda x, y: x - y, best_inner_state.params, train_state.params)
-                updated_params = jax.tree_util.tree_map(lambda x, y: x + best_step_size * y, train_state.params, dir)
-                train_state = train_state.replace(
-                    step=train_state.step + 1,
-                    opt_state=best_inner_state.opt_state,
-                    params=updated_params,
-                    warmstart_params=best_inner_state.params,
-                )
-                print(f"Chosen checkpoint: {best_checkpoint}, step_size: {best_step_size:.6f}", flush=True)
-                metrics = checkpoint_metrics[best_checkpoint]  # so b_norm/relative_residual reflect the chosen checkpoint
-                if step % FLAGS.log_freq == 0:
-                    defer_wandb({
-                        "chosen_inner_checkpoint": best_checkpoint,
-                        "step_size": best_step_size,
-                        "global_step": step,
-                        "loss": baseline_loss,
-                    }, step=step)
-                if FLAGS.weight_average:
-                    alpha = FLAGS.weight_average_decay
-                    ema = jax.tree_util.tree_map(lambda x, y: alpha * x + (1 - alpha) * y, ema, updated_params)
-
             else:
-                # ---------------- Existing (non-adaptive) behavior, unchanged math ----------------
                 outer_params_before = train_state.params
                 do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
                 log_inner_quadratic = FLAGS.gauss_newton and FLAGS.log_inner_steps
@@ -2481,9 +2358,14 @@ def main(argv):
                     )
                     if log_inner_quadratic or (do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter):
                         gn_quadratic_rng = sharded_rng
-                    inner_state, sharded_rng, metrics = sharded_train_step(
-                        inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd, is_last_step
-                    )
+                    if FLAGS.gauss_newton:
+                        inner_state, sharded_rng, metrics = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, is_last_step
+                        )
+                    else:
+                        inner_state, sharded_rng, metrics = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd
+                        )
                     if (i + 1) == 1 or (i + 1) % 100 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
                     if log_inner_quadratic:

@@ -7,7 +7,9 @@ class FlagTest(unittest.TestCase):
     def test_alias_resolution(self):
         tree=ast.parse(Path('EasyLM/models/llama/llama_train_gn.py').read_text())
         main=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='main')
-        code=compile(ast.Module(body=main.body[:3],type_ignores=[]),'flags','exec')
+        guard = next(i for i, n in enumerate(main.body) if isinstance(n, ast.If)
+                     and ast.unparse(n.test).startswith('FLAGS.n_micro < 0'))
+        code=compile(ast.Module(body=main.body[guard:guard+3],type_ignores=[]),'flags','exec')
         for new,old,want in [(0,1,1),(0,4,4),(4,1,4),(8,4,8)]:
             flags=SimpleNamespace(n_micro=new,cg_n_micro=old)
             exec(code,dict(FLAGS=flags))

@@ -58,7 +58,7 @@ def router(config):
     namespace = dict(copy=copy, DatasetFactory=DatasetFactory, deque=deque)
     exec(compile(ast.Module([auxiliary, wrapper], []), str(path), 'exec'), namespace)
     flags = SimpleNamespace(train_dataset=config, optimizer_type='adamw', gauss_newton=True,
-        single_batch_inner=True, adaptive_inner_loop=False, train_batch_growth_interval=0,
+        single_batch_inner=True, train_batch_growth_interval=0,
         start_tokens=0, load_dataset_state='', cg_resume_state='', ls_reuse_lag=0,
         linesearch=True, ls_eval_batches=1, train_dataset_batch_size=4)
     progress = resolve_progress(0, 50331648)

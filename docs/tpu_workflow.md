@@ -257,7 +257,7 @@ The starter is a **parameter-only** warm start:
 trainstate_params::gs://gfn-soo/checkpoints/warmup_150m/1_0/streaming_train_state
 ```
 
-`load_dataset_state`, `load_llama_config`, and `update_llama_config` start empty.
+`load_dataset_state` starts empty. The baseline trainer also retains its empty model-config flags.
 Checkpoint flags are passed unchanged. A fresh run identity does not prevent
 explicitly loading a checkpoint, and it does not mean optimizer/data continuation
 is interchangeable between solvers.

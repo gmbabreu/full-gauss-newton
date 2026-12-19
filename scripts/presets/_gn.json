@@ -2,7 +2,6 @@
   "gauss_newton": true,
   "reset_start": false,
   "single_batch_inner": true,
-  "adaptive_inner_loop": false,
   "linesearch": true,
   "armijo_linesearch": true,
   "armijo_beta": 0.5,
