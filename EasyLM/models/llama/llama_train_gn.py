@@ -3,17 +3,14 @@ import math
 import numbers
 import warnings
 import json
-from functools import partial
 from collections import deque
 
-from google.cloud import storage
 
 from tqdm import tqdm, trange
 import numpy as np
 import mlxu
 import subprocess as sp
 
-import timeit
 import os
 import wandb
 from libtpu.sdk import monitoring as tpu_monitoring
@@ -25,7 +22,6 @@ from jax import linearize, linear_transpose
 from jax.experimental import multihost_utils
 from jax.experimental.pjit import pjit
 from jax.sharding import PartitionSpec as PS
-from flax.training.train_state import TrainState
 from transformers import AutoTokenizer
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.scipy.sparse.linalg import cg
@@ -467,9 +463,7 @@ def count_params(params):
         total_count += jnp.prod(jnp.array(param_value.size))
         if not is_embedding_param(param_name[-1].key, param_value):
             non_embedding_count += jnp.prod(jnp.array(param_value.size))
-            print(param_name[-5:], is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        else:
-            print(param_name, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
+
     # print(non_embedding_count)
     return total_count, non_embedding_count
 
@@ -930,7 +924,7 @@ def main(argv):
             def create_param_selector(params):
                 """
                 Return a pytree (same structure as params) whose leaves are strings
-                ('adamw' or 'muon'), AND print out the name of each parameter and its assignment.
+                ('adamw' or 'muon').
                 """
                 # 1) Flatten the nested param dict so we get name tuples -> arrays
                 flat_params = flatten_dict(params, sep='.')
@@ -955,10 +949,7 @@ def main(argv):
                 return selector_tree
 
         
-            def param_selector(params):
-                return create_param_selector(params)
-            
-            optimizer = optax.multi_transform(transform_dict, param_selector)
+            optimizer = optax.multi_transform(transform_dict, create_param_selector)
         elif optimizer_type == 'sgd':
             if grad_clip:
                 raise ValueError(
@@ -1763,11 +1754,6 @@ def main(argv):
         )
     
 
-    def shard_batch(batch, num_devices):
-        # Shard each tensor along the first axis
-        sharded = {k: np.array_split(v, num_devices) for k, v in batch.items()}
-        # Group the shards for each device into a list of dictionaries
-        return [{k: sharded[k][i] for k in batch} for i in range(num_devices)]
 
     
 
@@ -1816,7 +1802,6 @@ def main(argv):
                     print('\tstart tokens:', start_tokens)
 
             if train_state is not None: # do this in both cases
-                opt_state = train_state.opt_state
                 if train_state.warmstart_params:
                     warmstart_params = train_state.warmstart_params
 

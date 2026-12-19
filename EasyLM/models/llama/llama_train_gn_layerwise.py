@@ -46,7 +46,7 @@ from EasyLM.gcs_utils import (
 )
 
 from EasyLM.layerwise_utils import (LayerState, get_layer_params, merge_layer_params, 
-                                    print_layer_param_keys, get_layer_param_keys)
+                                    get_layer_param_keys)
 
 FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     tmp_dir='/tmp',
@@ -138,9 +138,7 @@ def count_params(params):
         total_count += jnp.prod(jnp.array(param_value.size))
         if not is_embedding_param(param_name[-1].key, param_value):
             non_embedding_count += jnp.prod(jnp.array(param_value.size))
-            print(param_name[-5:], is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        else:
-            print(param_name, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
+
     # print(non_embedding_count)
     return total_count, non_embedding_count
 
@@ -444,16 +442,6 @@ def main(argv):
         return LayerState.create(full_params=params, tx=all_optimizers[layer_idx], apply_fn=model.apply, layer=layer_name, num_hidden_layers=llama_config.num_hidden_layers)
 
 
-    def init_fn_layerwise(rng):
-        rng_generator = JaxRNG(rng)
-        params = model.init(
-            input_ids=jnp.zeros((4, seq_length), dtype=jnp.int32),
-            position_ids=jnp.zeros((4, seq_length), dtype=jnp.int32),
-            attention_mask=jnp.ones((4, seq_length), dtype=jnp.int32),
-            rngs=rng_generator(LLaMAConfigurator.rng_keys()),
-        )
-        layer_states = [create_layer_state_from_params(params, idx, layer_name) for idx, layer_name in enumerate(layers)]
-        return layer_states
 
     def create_trainstate_from_params(params):
         return TrainState.create(params=params, tx=all_optimizers[0], apply_fn=None) # pass optimizer just for init, not used
@@ -739,11 +727,6 @@ def main(argv):
         )
     
 
-    def shard_batch(batch, num_devices):
-        # Shard each tensor along the first axis
-        sharded = {k: np.array_split(v, num_devices) for k, v in batch.items()}
-        # Group the shards for each device into a list of dictionaries
-        return [{k: sharded[k][i] for k in batch} for i in range(num_devices)]
 
     
     def loss_fn(params, batch, rng):
