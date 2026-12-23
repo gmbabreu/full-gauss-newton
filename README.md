@@ -101,7 +101,7 @@ print the configuration without starting training.
 ```bash
 python scripts/run_experiment.py adam
 python scripts/run_experiment.py gn_adam --inner_loop_iter=60
-python scripts/run_experiment.py pcg_jacobi
+python scripts/run_experiment.py pcg_jacobi --lr_sched=global_cosine
 ```
 
 Other GN presets include `gn_muon`, `gn_sgd`, `gn_rmsprop` and
@@ -113,6 +113,39 @@ are `gauss_newton=False`, `single_batch_inner=False`, `linesearch=False` and
 `--linesearch=False` because it always evaluates candidates. Ordinary GN
 without line search can omit the selector. For the default quadratic
 diagnostics, use `--single_batch_inner=True`.
+
+### Promises and Pitfalls of Second Order Optimization
+
+[Paper recipes](experiments/paper.sh) supply the preset and overrides as Bash
+arrays. From the repository root, preview one locally with either command.
+
+```bash
+source experiments/paper.sh
+python3 scripts/run_experiment.py "${paper_g23[@]}"
+bash scripts/tpu.sh 1 run "${paper_g23[@]}" --dry-run
+```
+
+| Experiment | Arrays |
+|---|---|
+| 45M AdamW and Adam-GN, including fidelity and transfer | `paper_a5`, `paper_g23` |
+| 150M AdamW and Adam-GN | `paper_adam150`, `paper_gn150` |
+| 45M K = 10, 30, 60, 120, 240 at B512 | `paper_g41`, `paper_g42`, `paper_g18`, `paper_g43`, `paper_g44` |
+| Same K order at B2048 | `paper_g46`, `paper_g47`, `paper_g15`, `paper_g48`, `paper_g49` |
+| 150M damping, μ = 10⁻², 10⁻⁴, 10⁻⁶ | `paper_adamgn_1em2`, `paper_pcg_1em2` and their `1em4`, `1em6` variants |
+| 150M cosine restarted per solve | `paper_restart_002`, `paper_restart_004` |
+| 45M inner trajectories | `paper_inner_adam`, `paper_inner_rmsprop`, `paper_inner_sgd`, `paper_inner_msgd` |
+| 45M ten-pass replay | `paper_replay_adam`, `paper_replay_gn` |
+| Historical B720 commands | `paper_adam50`, `paper_muon` (8-device mesh), `paper_long_pcg` |
+
+The recipes use the original warmup checkpoints and require bucket access for
+training. W&B IDs in comments identify source runs. The launcher creates fresh
+IDs. The inner Adam recipe uses g23 with K = 256 and inner logging enabled.
+The solver commands alone cannot identify the exact appendix checkpoints.
+
+For warmup-inclusive plots, 45M `total_tokens` already includes 50,331,648.
+These 150M recipes preserve the historical zero origin, so add 150,011,904 once
+for those plots. Use the raw 150M counter for efficiency from the checkpoint.
+At B512, g18 used `optimizer_wd=0` while the other four K runs used `0.001`.
 
 ### W&B history
 
