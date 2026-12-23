@@ -1893,7 +1893,8 @@ def main(argv):
         wandb.define_metric('inner_loss', step_metric='inner_step')
         wandb.define_metric('inner_gradient_norm', step_metric='inner_step')
         wandb.define_metric('inner_param_norm', step_metric='inner_step')
-        wandb.define_metric('inner_gpu_memory', step_metric='inner_step')
+        if not FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+            wandb.define_metric('inner_gpu_memory', step_metric='inner_step')
         wandb.define_metric('inner_learning_rate', step_metric='inner_step')
         wandb.config.update({'training_progress': progress.state_dict()}, allow_val_change=True)
         wandb.config.update({
@@ -2381,7 +2382,8 @@ def main(argv):
                         log_metrics['inner_loss'] = float(metrics['linear_model_loss'])
                         log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
                         log_metrics['inner_param_norm'] = metrics['param_norm']
-                        log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
+                        if not FLAGS.gauss_newton:
+                            log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
                         log_metrics['inner_learning_rate'] = metrics['learning_rate']
                         wandb.log(jax.device_get(log_metrics), commit=True)
                     if FLAGS.weight_average and not FLAGS.linesearch:
@@ -2615,6 +2617,14 @@ def main(argv):
                 log_metrics.update(pending_record)
                 log_metrics.update(timing.metrics())
                 log_metrics = progress.record(step, **log_metrics)
+                # Filter the finished row only. Deferred CG fields also appear
+                # between regular reports. The solver still needs its raw metrics.
+                if FLAGS.gauss_newton or FLAGS.optimizer_type == 'cg':
+                    for name in ('accuracy', 'perplexity', 'gpu_memory', 'linear_model_loss'):
+                        log_metrics.pop(name, None)
+                if FLAGS.optimizer_type == 'cg':
+                    for name in ('learning_rate', 'cg_gn_jacobi_gvp_count', 'momentum_dir_norm'):
+                        log_metrics.pop(name, None)
                 # Evaluation has consumed RNG; commit CG state before publishing the row.
                 if FLAGS.optimizer_type == 'cg' and (
                         (FLAGS.save_model_freq > 0 and (step + 1) % FLAGS.save_model_freq == 0)

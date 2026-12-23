@@ -11,11 +11,14 @@ TRAINER = Path(__file__).resolve().parents[1] / 'EasyLM/models/llama/llama_train
 
 def logging_blocks():
     tree = ast.parse(TRAINER.read_text())
-    setup = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            if ast.unparse(node.value.func) == 'wandb.define_metric':
-                setup.append(node)
+        if isinstance(node, ast.With):
+            # Execute enclosing conditions, not just the nested define_metric calls.
+            declarations = [stmt for stmt in node.body if any(
+                isinstance(n, ast.Call) and ast.unparse(n.func) == 'wandb.define_metric'
+                for n in ast.walk(stmt))]
+            if declarations:
+                setup = declarations
         if isinstance(node, ast.If) and ast.unparse(node.test) == 'FLAGS.log_inner_steps':
             block = node
     return setup, block
@@ -26,12 +29,13 @@ def execute(nodes, namespace):
                  str(TRAINER), 'exec'), namespace)
 
 
-def emit(wandb, *, rank=0, enabled=True, count=25, outer_steps=(0, 1)):
+def emit(wandb, *, rank=0, enabled=True, count=25, outer_steps=(0, 1), gn=True):
     setup, block = logging_blocks()
     namespace = dict(
         wandb=wandb, jax=SimpleNamespace(process_index=lambda: rank, device_get=lambda x: x),
-        log_inner_quadratic=True, inner_quad={'gn_quad/loss_improvement': 0.125},
-        FLAGS=SimpleNamespace(log_inner_steps=enabled, inner_loop_iter=count),
+        log_inner_quadratic=gn, inner_quad={'gn_quad/loss_improvement': 0.125},
+        FLAGS=SimpleNamespace(log_inner_steps=enabled, inner_loop_iter=count,
+                              gauss_newton=gn, optimizer_type='adamw'),
         metrics=dict(relative_residual=0.25, linear_model_loss=1.0,
                      gradient_norm=0.1, param_norm=2.0, gpu_memory=0,
                      learning_rate=0.01),
@@ -45,6 +49,16 @@ def emit(wandb, *, rank=0, enabled=True, count=25, outer_steps=(0, 1)):
 
 
 class InnerResidualLoggingTest(unittest.TestCase):
+    def test_gpu_memory_is_retained_only_for_prox_linear(self):
+        for gn in (True, False):
+            wandb = Mock()
+            rows = emit(wandb, count=1, gn=gn)
+            names = [c.args[0] for c in wandb.define_metric.call_args_list]
+            self.assertEqual('inner_gpu_memory' in names, not gn)
+            for row in rows:
+                self.assertEqual('inner_gpu_memory' in row, not gn)
+                self.assertEqual(row['inner_loss'], 1.)
+
     def test_loss_and_improvement_share_one_row_per_inner_step(self):
         wandb = Mock()
         rows = emit(wandb)

@@ -400,7 +400,7 @@ def test_stop_flag_forces_log_before_break_off_cadence():
     log_block = next(node for node in ast.walk(TREE) if isinstance(node, ast.If)
                      and ast.unparse(node.test) == 'should_log')
     logs = []
-    ns = dict(FLAGS=NS(log_freq=50, train_batch_growth_interval=0, optimizer_type='adamw',
+    ns = dict(FLAGS=NS(log_freq=50, train_batch_growth_interval=0, optimizer_type='adamw', gauss_newton=True,
                        stop_after_first_outer_step=True, eval_freq=0, eval_steps=0),
               step=7, do_condition=False, metrics={'completed': 1},
               get_tpu_metrics=lambda: {}, global_norm=lambda _: 2.,
