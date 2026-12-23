@@ -101,6 +101,23 @@ class RoutingTests(unittest.TestCase):
 
 
 class PresetTests(unittest.TestCase):
+    def test_backtracking_validation_after_overrides(self):
+        for name in experiment.choices():
+            if name == 'adam':
+                continue
+            flags = experiment.resolve(name, ['--normalize_step=False', '--ls_range=7'])['flags']
+            self.assertIs(flags['armijo_linesearch'], True)
+            with self.assertRaisesRegex(ValueError, 'normalize_step'):
+                experiment.resolve(name, ['--normalize_step=True'])
+            with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+                experiment.resolve(name, ['--armijo_linesearch=False'])
+        no_search = ['--linesearch=False', '--armijo_linesearch=0', '--fixed_step_size=.25']
+        experiment.resolve('gn_adam', no_search)
+        with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+            experiment.resolve('pcg_jacobi', no_search)
+        with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+            experiment.resolve('gn_adam', no_search + ['--optimizer_type=cg'])
+
     def test_all_presets_and_solver_settings(self):
         self.assertEqual(set(experiment.choices()), {'adam', 'gn_adam', 'gn_muon', 'gn_rmsprop',
                           'gn_sgd', 'pcg_jacobi', 'pcg_interpolated'})

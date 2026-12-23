@@ -111,7 +111,11 @@ Other GN presets include `gn_muon`, `gn_sgd`, `gn_rmsprop` and
 `pcg_interpolated`. See [the workflow](docs/tpu_workflow.md) for the launcher.
 The GN presets enable single-batch solves and backtracking. Raw trainer defaults
 are `gauss_newton=False`, `single_batch_inner=False`, `linesearch=False` and
-`armijo_linesearch=False`. A preset supplies additional required settings.
+`armijo_linesearch=False`. Raw commands that enable line search must pass
+`--armijo_linesearch=True`. CG requires this even with a fixed scale or
+`--linesearch=False` because it always evaluates candidates. Ordinary GN
+without line search can omit the selector. For the default quadratic
+diagnostics, use `--single_batch_inner=True`.
 
 ### W&B history
 
@@ -214,7 +218,7 @@ python sweep_launcher.py \
 
 ## 150M Full Gauss–Newton Run
 
-This reproduces the main GN experiment from Figure 1 of the paper.
+This example uses single-batch GN with backtracking. The historical grid recipe used a different set of candidate scales.
 
 Before running:
 
@@ -261,7 +265,8 @@ python sweep_launcher.py \
     --inner_clip_gradient=1 \
     --weight_average=False \
     --linesearch=True \
-    --ls_range=10 \
+    --single_batch_inner=True \
+    --armijo_linesearch=True \
     --log_inner_steps=False \
     --tokenizer='google-t5/t5-base' \
     --train_dataset.type='huggingface' \
@@ -283,7 +288,7 @@ python sweep_launcher.py \
     --wandb_entity='<WANDB_ENTITY>' \
     --wandb_dir='/tmp' \
     --output_dir='<OUTPUT_DIR>/gn_150m' \
-    --notes='GN 150M bsz=240M lr=0.003 wd=0.01 fig1' \
+    --notes='GN 150M with backtracking lr=0.003' \
     --gauss_newton=True \
     --reset_start=False
 ```

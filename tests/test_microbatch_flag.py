@@ -23,7 +23,9 @@ class FlagTest(unittest.TestCase):
         node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='validate_flags')
         ns={}
         exec(compile(ast.Module(body=[node],type_ignores=[]),'resume','exec'),ns)
-        check=ns['validate_flags']
+        def check(saved, current):
+            ns['validate_flags'](dict(saved, armijo_linesearch=True),
+                                 dict(current, armijo_linesearch=True))
         check({'cg_n_micro':4},{'n_micro':4,'cg_n_micro':4})
         check({'cg_n_micro':1},{'n_micro':0,'cg_n_micro':1})
         with self.assertRaises(ValueError):

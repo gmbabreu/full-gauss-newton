@@ -216,11 +216,11 @@ class HelpersAndFlagsTest(unittest.TestCase):
             validate(config)
 
     def test_resume_legacy_defaults_and_jacobi_changes(self):
-        old = {'optimizer_type': 'cg'}
+        old = {'optimizer_type': 'cg', 'armijo_linesearch': True}
         current = dict(old, cg_preconditioner='adam_diag', cg_damping_mu=0., cg_gn_jacobi_probes=4)
         cg_resume.validate_flags(old, current)
         cg_resume.validate_flags(current, old)
-        self.assertEqual(old, {'optimizer_type': 'cg'})
+        self.assertEqual(old, {'optimizer_type': 'cg', 'armijo_linesearch': True})
         jacobi = dict(current, cg_preconditioner='gn_jacobi', cg_damping_mu=.2)
         cg_resume.validate_flags(jacobi, dict(jacobi))
         for key, value in (('cg_preconditioner', 'adam_diag'), ('cg_damping_mu', .3),

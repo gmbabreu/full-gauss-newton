@@ -53,7 +53,7 @@ class State:
 
 class AcceptedGNComparisonTest(unittest.TestCase):
     def run_update(self, solver='cg', *, enabled=True, step=0, fixed=0.,
-                   linesearch=True, armijo=False, restricted=None, export=False,
+                   linesearch=True, restricted=None, export=False,
                    exported=False, trials=False):
         flags = SimpleNamespace(
             export_update_geometry=export,
@@ -64,8 +64,8 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             log_update_balance=False, weight_average=False,
             linesearch=linesearch, gauss_newton=True, n_micro=3,
             cg_interpolation_lambda=1., cg_lambda_batch_denominator=0,
-            cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=armijo,
-            armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=7,
+            cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=True,
+            armijo_init_step=1., armijo_beta=.5, patience=1,
             ls_eval_batches=2, ls_reuse_lag=0)
         if restricted:
             setattr(flags, *restricted)
@@ -160,35 +160,34 @@ class AcceptedGNComparisonTest(unittest.TestCase):
 
     def test_accepted_scale_and_actual_losses_reuse_candidate(self):
         for solver in ('cg', 'adamw'):
-            for armijo in (False, True):
-                with self.subTest(solver=solver, armijo=armijo):
-                    ns, calls, pulls, _, _, loss, solve = self.run_update(solver, armijo=armijo)
-                    alpha = float(ns['effective_step_size'])
-                    self.assertAlmostEqual(alpha, .25, places=5)
-                    self.assertNotEqual(float(ns['losses'][-1][0]), alpha)
-                    metrics = ns['metrics']
-                    expected_prediction = -alpha * (metrics['gn_quad/g_dot_d'] +
-                                                   .5 * alpha * metrics['gn_quad/d_G_d'])
-                    self.assertAlmostEqual(float(metrics['gn_quad/accepted_predicted_improvement']),
-                                           float(expected_prediction), places=6)
-                    base = float(loss(jnp.array(1.), solve, jax.random.PRNGKey(0))[0])
-                    accepted = float(loss(ns['train_state'].params, solve, jax.random.PRNGKey(0))[0])
-                    self.assertAlmostEqual(metrics['gn_quad/accepted_actual_improvement_solve'],
-                                           base - accepted, places=6)
-                    accepted_ls = next(float(l) for s, l in ns['losses'] if float(s) == alpha)
-                    self.assertAlmostEqual(metrics['gn_quad/accepted_actual_improvement_linesearch'],
-                                           ns['baseline_loss'] - accepted_ls, places=6)
-                    # Baselines + tested candidates + exactly two solve evaluations.
-                    self.assertEqual(len(calls), 2 * (1 + len(ns['losses'])) + 2)
-                    np.testing.assert_array_equal(calls[-1][1], calls[-2][1])
-                    np.testing.assert_array_equal(calls[-1][1], jax.random.PRNGKey(17))
-                    self.assertEqual(pulls, ['linesearch', 'linesearch'])
+            with self.subTest(solver=solver):
+                ns, calls, pulls, _, _, loss, solve = self.run_update(solver)
+                alpha = float(ns['effective_step_size'])
+                self.assertAlmostEqual(alpha, .25, places=5)
+                self.assertNotEqual(float(ns['losses'][-1][0]), alpha)
+                metrics = ns['metrics']
+                expected_prediction = -alpha * (metrics['gn_quad/g_dot_d'] +
+                                               .5 * alpha * metrics['gn_quad/d_G_d'])
+                self.assertAlmostEqual(float(metrics['gn_quad/accepted_predicted_improvement']),
+                                       float(expected_prediction), places=6)
+                base = float(loss(jnp.array(1.), solve, jax.random.PRNGKey(0))[0])
+                accepted = float(loss(ns['train_state'].params, solve, jax.random.PRNGKey(0))[0])
+                self.assertAlmostEqual(metrics['gn_quad/accepted_actual_improvement_solve'],
+                                       base - accepted, places=6)
+                accepted_ls = next(float(l) for s, l in ns['losses'] if float(s) == alpha)
+                self.assertAlmostEqual(metrics['gn_quad/accepted_actual_improvement_linesearch'],
+                                       ns['baseline_loss'] - accepted_ls, places=6)
+                # Baselines + tested candidates + exactly two solve evaluations.
+                self.assertEqual(len(calls), 2 * (1 + len(ns['losses'])) + 2)
+                np.testing.assert_array_equal(calls[-1][1], calls[-2][1])
+                np.testing.assert_array_equal(calls[-1][1], jax.random.PRNGKey(17))
+                self.assertEqual(pulls, ['linesearch', 'linesearch'])
 
     def test_trial_keys_are_opt_in_without_changing_the_search(self):
         for solver in ('cg', 'adamw'):
-            off, calls, pulls, quiet, *_ = self.run_update(solver, armijo=True)
+            off, calls, pulls, quiet, *_ = self.run_update(solver)
             on, verbose_calls, verbose_pulls, verbose, *_ = self.run_update(
-                solver, armijo=True, trials=True)
+                solver, trials=True)
             self.assertEqual(on['losses'], off['losses'])
             self.assertEqual(on['train_state'], off['train_state'])
             self.assertEqual(pulls, verbose_pulls)
@@ -215,8 +214,8 @@ class AcceptedGNComparisonTest(unittest.TestCase):
 
     def test_logging_preserves_updates_rng_state_and_data(self):
         for solver in ('cg', 'adamw'):
-            # Grid arithmetic produces .50000006, so a literal .5 override
-            # correctly needs evaluation too; 1.0 is an exact existing entry.
+            # Backtracking includes .5 exactly. The .25004 override needs
+            # fresh evaluations even though its rounded tag matches .25.
             for fixed in (0., 1., .5, .25004):
                 for step in (0, 1):
                     with self.subTest(solver=solver, fixed=fixed, step=step):
@@ -233,13 +232,36 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                         for key, value in off['metrics'].items():
                             np.testing.assert_array_equal(on['metrics'][key], value)
                         self.assertEqual(len(calls_on) - len(calls_off),
-                                         (4 if fixed in (.5, .25004) else 2) if step == 0 else 0)
+                                         (4 if fixed == .25004 else 2) if step == 0 else 0)
                         if step == 1:
                             self.assertFalse(any('/accepted_' in k for k in on['metrics']))
 
+    def test_retired_search_modes_fail_before_distributed_initialization(self):
+        main = function('main')
+        calls = [ast.unparse(n.value.func) for n in main.body
+                 if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)]
+        self.assertLess(calls.index('validate_search_flags'),
+                        calls.index('JaxDistributedConfig.initialize'))
+        ns = {}
+        execute([function('validate_search_flags')], ns)
+        validate = ns['validate_search_flags']
+        # Read the real raw defaults. Omission used to mean grid search.
+        defaults = next(n for n in ast.walk(TREE) if isinstance(n, ast.Call)
+                        and ast.unparse(n.func) == 'mlxu.define_flags_with_default')
+        raw = {k.arg: ast.literal_eval(k.value) for k in defaults.keywords
+               if k.arg in ('normalize_step', 'armijo_linesearch', 'linesearch', 'optimizer_type')}
+        validate(SimpleNamespace(**raw))
+        for solver in ('cg', 'adamw'):
+            config = dict(raw, optimizer_type=solver, linesearch=solver != 'cg', fixed_step_size=.25)
+            with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+                validate(SimpleNamespace(**config))
+            config['armijo_linesearch'] = True
+            validate(SimpleNamespace(**config))
+            with self.assertRaisesRegex(ValueError, 'normalize_step'):
+                validate(SimpleNamespace(**dict(config, normalize_step=True)))
+
     def test_restrictions_warn_and_preserve_existing_diagnostics(self):
-        for restriction in (('normalize_step', True), ('outer_momentum_beta', .5),
-                            ('outer_weight_decay', .1)):
+        for restriction in (('outer_momentum_beta', .5), ('outer_weight_decay', .1)):
             # Ordinary GN does not implement outer momentum; the logging gate
             # must nevertheless conservatively skip it, as requested.
             ns, calls, _, _, caught, _, _ = self.run_update('adamw', restricted=restriction)

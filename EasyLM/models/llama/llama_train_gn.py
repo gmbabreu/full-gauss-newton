@@ -126,14 +126,14 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     weight_average_decay=0.99,
     load_ema_checkpoint='',
     linesearch=False,
-    ls_range=5,
-    normalize_step=False,
+    ls_range=5,  # Inert on backtracking runs. Retain for old CLI and geometry metadata.
+    normalize_step=False,  # Compatibility only. True is rejected before initialization.
     single_batch_inner=False,
     fixed_step_size=0.0,
     ls_reuse_lag=0,  # 0: fresh data; positive: reuse past solve batches.
     ls_eval_batches=0,  # 0 means: default to inner_loop_iter
     outer_momentum_beta=0.0,
-    armijo_linesearch=False,
+    armijo_linesearch=False,  # Require explicit opt-in where omission used to select grid search.
     armijo_beta=0.5,
     armijo_init_step=1.0,
 
@@ -524,7 +524,17 @@ def reused_ls_batch(history, current):
     return selected, age
 
 
+def validate_search_flags(flags):
+    if flags.normalize_step:
+        raise ValueError('normalize_step=True was retired. Use the legacy revision for normalized runs.')
+    # CG always evaluates candidates, even when a fixed step overrides the result.
+    if (flags.linesearch or flags.optimizer_type == 'cg') and not flags.armijo_linesearch:
+        raise ValueError('Grid search was retired. Set --armijo_linesearch=True for backtracking '
+                         'or use the legacy revision to reproduce a grid run.')
+
+
 def main(argv):
+    validate_search_flags(FLAGS)
     validate_ls_reuse(FLAGS)
     if FLAGS.n_micro < 0 or FLAGS.cg_n_micro <= 0:
         raise ValueError('n_micro must be nonnegative; cg_n_micro must be positive')
@@ -541,10 +551,8 @@ def main(argv):
                 or not FLAGS.single_batch_inner):
             raise ValueError('Update geometry requires non-adaptive CG or GN '
                              'with single_batch_inner=True')
-        if (FLAGS.normalize_step or FLAGS.outer_momentum_beta != 0.0
-                or FLAGS.outer_weight_decay != 0.0):
-            raise ValueError('Update geometry requires normalize_step=False, '
-                             'outer_momentum_beta=0, and outer_weight_decay=0')
+        if FLAGS.outer_momentum_beta != 0.0 or FLAGS.outer_weight_decay != 0.0:
+            raise ValueError('Update geometry requires outer_momentum_beta=0 and outer_weight_decay=0')
         if (FLAGS.cg_resume_state or not FLAGS.load_checkpoint.startswith(
                 ('trainstate_params::', 'params::', 'flax_params::'))):
             raise ValueError('Update geometry requires params-only checkpoint '
@@ -563,11 +571,10 @@ def main(argv):
             raise ValueError('GN quadratic logging requires positive inner_loop_iter and log_freq')
 
     log_accepted_gn = FLAGS.log_gn_quadratic and (
-        not FLAGS.normalize_step and FLAGS.outer_momentum_beta == 0.0
-        and FLAGS.outer_weight_decay == 0.0)
+        FLAGS.outer_momentum_beta == 0.0 and FLAGS.outer_weight_decay == 0.0)
     if FLAGS.log_gn_quadratic and not log_accepted_gn:
         warnings.warn('Skipping accepted GN comparison metrics: requires '
-                      'normalize_step=False, outer_momentum_beta=0, and '
+                      'outer_momentum_beta=0 and '
                       'outer_weight_decay=0; existing GN diagnostics remain enabled.')
 
     if FLAGS.condition_log:
@@ -2133,50 +2140,34 @@ def main(argv):
             # ------------------------------------------------------------------
             def run_linesearch(base_params, dir, ls_batches, ls_rngs, init_step=None):
                 losses = []
-                if FLAGS.armijo_linesearch:
-                    step_size = init_step if init_step is not None else FLAGS.armijo_init_step
-                    best_loss = float("inf")
-                    best_step_size = step_size
-                    patience = FLAGS.patience
-                    bad = 0
-                    while step_size > 1e-6:
-                        updated_params = jax.tree_util.tree_map(
-                            lambda x, y: x + step_size * y, base_params, dir
-                        )
-                        updated_params = apply_outer_decay(base_params, updated_params)
-                        accumulated_loss = 0.0
-                        for batch, subrng in zip(ls_batches, ls_rngs):
-                            loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                            accumulated_loss += loss
-                        average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
-                        print(f"step={step_size:.6f}  loss={average_loss:.6f}")
-                        losses.append((step_size, average_loss))
-                        if average_loss < best_loss:
-                            best_loss = average_loss
-                            best_step_size = step_size
-                            bad = 0
-                        else:
-                            bad += 1
-                        if bad >= patience:
-                            break
-                        step_size *= FLAGS.armijo_beta
-                    step_size = best_step_size
-                    print(f"Chosen step size: {step_size:.6f}\n")
-                else:
-                    ls_candidates = [1 / jnp.sqrt(2) ** i for i in range(FLAGS.ls_range)]
-                    for step_size in ls_candidates:
-                        updated_params = jax.tree_util.tree_map(
-                            lambda x, y: x + step_size * y, base_params, dir
-                        )
-                        updated_params = apply_outer_decay(base_params, updated_params)
-                        accumulated_loss = 0.0
-                        for batch, subrng in zip(ls_batches, ls_rngs):
-                            loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                            accumulated_loss += loss
-                        average_loss = accumulated_loss / len(ls_batches)
-                        losses.append((step_size, average_loss))
-                    step_size, _ = min(losses, key=lambda x: x[1])
-                    step_size = jax.device_get(step_size)
+                step_size = init_step if init_step is not None else FLAGS.armijo_init_step
+                best_loss = float("inf")
+                best_step_size = step_size
+                patience = FLAGS.patience
+                bad = 0
+                while step_size > 1e-6:
+                    updated_params = jax.tree_util.tree_map(
+                        lambda x, y: x + step_size * y, base_params, dir
+                    )
+                    updated_params = apply_outer_decay(base_params, updated_params)
+                    accumulated_loss = 0.0
+                    for batch, subrng in zip(ls_batches, ls_rngs):
+                        loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
+                        accumulated_loss += loss
+                    average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
+                    print(f"step={step_size:.6f}  loss={average_loss:.6f}")
+                    losses.append((step_size, average_loss))
+                    if average_loss < best_loss:
+                        best_loss = average_loss
+                        best_step_size = step_size
+                        bad = 0
+                    else:
+                        bad += 1
+                    if bad >= patience:
+                        break
+                    step_size *= FLAGS.armijo_beta
+                step_size = best_step_size
+                print(f"Chosen step size: {step_size:.6f}\n")
                 return step_size, losses
 
             def pull_ls_batches_and_baseline(sharded_rng, base_params, dataset):
@@ -2278,10 +2269,6 @@ def main(argv):
                         jax.device_get(update_balance_metrics(dir)),
                         step=step,
                     )
-                if FLAGS.normalize_step:
-                    dir_norm_val = global_norm(dir)
-                    dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
-
                 if FLAGS.outer_momentum_beta > 0.0:
                     raw_dir_norm = global_norm(dir)
                     prev_update_norm = global_norm(outer_prev_update)
@@ -2418,10 +2405,6 @@ def main(argv):
                             jax.device_get(update_balance_metrics(dir)),
                             step=step,
                         )
-                    if FLAGS.normalize_step:
-                        dir_norm_val = global_norm(dir)
-                        dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
-
                     step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
 
                     effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
