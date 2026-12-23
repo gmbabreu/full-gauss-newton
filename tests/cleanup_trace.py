@@ -13,7 +13,6 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
-from functools import partial
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 import jax
@@ -92,9 +91,7 @@ def trace(root, *, p3=False, trials=False):
                     warmstart=st.warmstart_params, step=st.step,
                     grads=st.last_grads)
 
-    # Exercise the unchanged prox-linear kernel, the live layerwise state
-    # and weighted kernel, and the Muon selector against the same revision.
-    from EasyLM.layerwise_utils import LayerState, get_layer_params, merge_layer_params
+    # Compare the full-model prox-linear kernel and the Muon selector.
     legacy_ns = dict(jax=jax, jnp=jnp, optax=optax, lax=jax.lax,
         linearize=jax.linearize, linear_transpose=jax.linear_transpose,
         with_sharding_constraint=lambda x, _: x, PS=lambda *args: None,
@@ -120,30 +117,17 @@ def trace(root, *, p3=False, trials=False):
                  target_tokens=jnp.arange(10).reshape(5, 2) % 4,
                  loss_masks=jnp.ones((5, 2)))
     p = jax.tree.map(lambda x: x + .1, base)
-    layer_tree = ast.parse((root / 'EasyLM/models/llama/llama_train_gn_layerwise.py').read_text())
-    execute([function('train_step_gauss_newton', layer_tree)], legacy_ns)
-    legacy_ns.update(get_layer_params_partial=partial(get_layer_params, num_hidden_layers=2),
-                     merge_layer_params_partial=partial(merge_layer_params, num_hidden_layers=2))
     for wd in (0., .01):
         tx = optax.adamw(.01)
         st = CustomTrainState.create(apply_fn=None, params=p, tx=tx)
         key = jax.random.PRNGKey(17)
         prox = jax.jit(legacy_ns['train_step_jvp'])
-        layer_step = jax.jit(legacy_ns['train_step_gauss_newton'])
-        layer = LayerState.create(full_params=p, tx=tx,
-            apply_fn=None, layer=0, num_hidden_layers=2)
-        # LayerState uses the same full-tree parameter shape for updates.
-        layer_base = base
-        prox_metrics, layer_metrics = [], []
-        layer_key = key
+        prox_metrics = []
         for _ in range(3):
             st, key, metrics = prox(st, base, key, batch, wd)
-            layer, layer_key, lm = layer_step(layer, layer_base, layer_key, batch, wd)
             prox_metrics.append(metrics)
-            layer_metrics.append(lm)
         legacy[str(wd)] = serial(dict(prox=dict(params=st.params, slots=jax.tree.leaves(st.opt_state),
-            metrics=prox_metrics, rng=key), layer=dict(params=jax.tree.leaves(layer.layer_params),
-            slots=jax.tree.leaves(layer.opt_state), metrics=layer_metrics, rng=layer_key)))
+            metrics=prox_metrics, rng=key)))
 
     results = {}
     # Keep the original penalty comparison matrix as the default mode.

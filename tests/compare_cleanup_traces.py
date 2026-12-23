@@ -51,7 +51,7 @@ def compare(baseline, candidate):
             if name.startswith('gn_'):
                 expected.pop('inner_loop_wd', None)
         assert expected == candidate['presets'][name], name
-    print('Muon, prox-linear and layerwise traces: exact')
+    print('Muon and prox-linear traces: exact')
     print(f"{len(candidate['traces'])} trajectory comparisons: all unaffected values exact")
     print(f"{len(candidate['presets'])} resolved presets: retained values exact")
     print('Max WD=0 surrogate roundoff:', maximum)

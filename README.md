@@ -1,6 +1,6 @@
 # The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton
 
-This repository accompanies the paper **“[The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton](https://arxiv.org/abs/2510.09378)” (Abreu et al., 2025)**. It builds off of the [EasyLM](https://github.com/young-geng/EasyLM) framework to support full and layer-wise **Gauss–Newton (GN)** preconditioning, as well as a prox-linear variant, to study the performance limits of second-order optimization in transformer-based language models.
+This repository accompanies the paper **“[The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton](https://arxiv.org/abs/2510.09378)” (Abreu et al., 2025)**. It builds off of the [EasyLM](https://github.com/young-geng/EasyLM) framework to support full **Gauss–Newton (GN)** preconditioning, as well as a prox-linear variant, to study the performance limits of second-order optimization in transformer-based language models.
 
 ---
 
@@ -13,12 +13,10 @@ EasyLM/
 ├── data.py (*)                         # Modified to handle option for pretokenized dataset
 ├── gcs_utils.py (+)                   # Utilities for checkpoint/data storage
 ├── jax_utils.py (*)                   # Additional JAX/training utilities
-├── layerwise_utils.py (+)             # Utilities for layer-wise GN computations
 ├── models/llama/
 │   ├── llama_model.py (*)             # Added configs for 45M and 150M models
 │   ├── llama_train.py (*)             # Baseline training: AdamW, Muon, SOAP
 │   ├── llama_train_gn.py (+)          # Full GN and GN-prox-linear methods
-│   ├── llama_train_gn_layerwise.py (+)# Layer-wise GN and GN-prox-linear
 ├── optimizers.py (*)                  # Modified to include additional baselines
 ├── pretokenize.py (+)                 # Data preprocessing and tokenization
 templates/
@@ -36,7 +34,6 @@ sweep_launcher.py (+)                  # Sweep launcher for hyperparameter tunin
 |---|---|
 | `llama_train.py` | Runs baseline optimizers (AdamW, Muon, SOAP). |
 | `llama_train_gn.py` | Runs full Gauss–Newton (GN) and GN-prox-linear methods. |
-| `llama_train_gn_layerwise.py` | Runs layer-wise GN and layer-wise GN-prox-linear methods. |
 
 ---
 ### How full GN works
@@ -137,12 +134,15 @@ fields while retaining `step_size`, all `gn_quad/*` diagnostics and the
 existing step and token axes. Rounded trial names can coincide at small
 scales. Acceptance uses the numerical candidate losses.
 
-### Layer-wise Gauss–Newton
+### Replaying earlier experiments
 
-```bash
-python sweep_launcher.py \
-    --program='EasyLM.models.llama.llama_train_gn_layerwise'
-```
+The [pre-cleanup revision](https://github.com/gmbabreu/full-gauss-newton/tree/b64909e55c49aa2178be453b144aee02c6d6cb92)
+contains the standalone `EasyLM.models.llama.llama_train_gn_layerwise` trainer,
+normalized directions (`--normalize_step=True`) and the alternative grid
+(`--armijo_linesearch=False` with `--ls_range`). Use that revision and the
+original command for those experiments. Current code rejects normalized runs
+and ambiguous search requests. It still accepts the old grid length as
+inactive metadata on supported runs. Hyperparameter sweeps are unchanged.
 
 Example SLURM templates are provided in `templates/` for multi-node or cluster execution.
 
@@ -301,7 +301,7 @@ Experiments are conducted on:
 
 - **45M- and 150M-parameter LLaMA models**
 - **C4 dataset**
-- AdamW, Muon, SOAP, Full GN, and Layer-wise GN optimizers
+- AdamW, Muon, SOAP and full GN optimizers
 
 For exact hyperparameters and setup details, see Appendix G of the paper.
 
