@@ -54,13 +54,14 @@ class State:
 class AcceptedGNComparisonTest(unittest.TestCase):
     def run_update(self, solver='cg', *, enabled=True, step=0, fixed=0.,
                    linesearch=True, armijo=False, restricted=None, export=False,
-                   exported=False):
+                   exported=False, trials=False):
         flags = SimpleNamespace(
             export_update_geometry=export,
             optimizer_type=solver, log_gn_quadratic=enabled, log_freq=2,
             normalize_step=False, outer_momentum_beta=0., outer_weight_decay=0.,
             single_batch_inner=True, inner_loop_iter=1, inner_loop_wd=0.,
-            log_inner_steps=False, log_update_balance=False, weight_average=False,
+            log_inner_steps=False, log_linesearch_trials=trials,
+            log_update_balance=False, weight_average=False,
             linesearch=linesearch, gauss_newton=True, n_micro=3,
             cg_interpolation_lambda=1., cg_lambda_batch_denominator=0,
             cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=armijo,
@@ -182,6 +183,24 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                     np.testing.assert_array_equal(calls[-1][1], calls[-2][1])
                     np.testing.assert_array_equal(calls[-1][1], jax.random.PRNGKey(17))
                     self.assertEqual(pulls, ['linesearch', 'linesearch'])
+
+    def test_trial_keys_are_opt_in_without_changing_the_search(self):
+        for solver in ('cg', 'adamw'):
+            off, calls, pulls, quiet, *_ = self.run_update(solver, armijo=True)
+            on, verbose_calls, verbose_pulls, verbose, *_ = self.run_update(
+                solver, armijo=True, trials=True)
+            self.assertEqual(on['losses'], off['losses'])
+            self.assertEqual(on['train_state'], off['train_state'])
+            self.assertEqual(pulls, verbose_pulls)
+            self.assertEqual(len(calls), len(verbose_calls))
+            for (p, rng), (other_p, other_rng) in zip(calls, verbose_calls):
+                self.assertEqual(p, other_p)
+                np.testing.assert_array_equal(rng, other_rng)
+            expected = [] if solver == 'cg' else [
+                {f'ls_loss_improvement_{scale:.4f}': on['baseline_loss'] - loss,
+                 'global_step': 0} for scale, loss in on['losses']]
+            self.assertFalse(any(k.startswith('ls_loss_improvement_') for r in quiet for k in r))
+            self.assertEqual(verbose, quiet + expected)
 
     def test_fixed_override_evaluates_actual_accepted_params(self):
         for solver in ('cg', 'adamw'):

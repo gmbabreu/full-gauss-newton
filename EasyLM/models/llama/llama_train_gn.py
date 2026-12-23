@@ -73,6 +73,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     log_time_offset_s=0.0,
     log_initial_eval=False,
     log_inner_steps=False,
+    log_linesearch_trials=False,
     save_model_freq=0,
     save_milestone_freq=0,
     eval_freq=0,
@@ -2433,13 +2434,14 @@ def main(argv):
                         "dir_norm": dir_norm,
                         "loss": baseline_loss,
                         }, step=step)
-                    for (_step_size, _loss) in losses:
-                        tag = f"{_step_size:.4f}"
-                        loss_improvement = baseline_loss - float(jax.device_get(_loss))
-                        defer_wandb({
-                            f"ls_loss_improvement_{tag}": loss_improvement,
-                            "global_step": step,
-                        }, step=step)
+                    if not FLAGS.gauss_newton or FLAGS.log_linesearch_trials:
+                        for (_step_size, _loss) in losses:
+                            tag = f"{_step_size:.4f}"
+                            loss_improvement = baseline_loss - float(jax.device_get(_loss))
+                            defer_wandb({
+                                f"ls_loss_improvement_{tag}": loss_improvement,
+                                "global_step": step,
+                            }, step=step)
 
                     updated_params = jax.tree_util.tree_map(lambda x, y: x + effective_step_size*y, train_state.params, dir)
                     updated_params = apply_outer_decay(train_state.params, updated_params)

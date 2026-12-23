@@ -49,6 +49,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(supported('muon', False))
         self.assertFalse(supported('unknown', True))
 
+    def test_trial_logging_is_reporting_only(self):
+        options = [{}, {'log_linesearch_trials': False}, {'log_linesearch_trials': True}]
+        for old in options:
+            for new in options:
+                saved = dict(old, optimizer_type='cg', armijo_linesearch=True, armijo_beta=.5)
+                current = dict(new, optimizer_type='cg', armijo_linesearch=True, armijo_beta=.5)
+                cg.validate_flags(saved, current)
+                with self.assertRaisesRegex(ValueError, 'armijo_beta'):
+                    cg.validate_flags(saved, dict(current, armijo_beta=.8))
+
     def test_spectrum_flags_are_reporting_only(self):
         saved = {'optimizer_type': 'cg', 'condition_log': False}
         current = dict(saved, condition_log=True,

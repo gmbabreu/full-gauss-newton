@@ -8,7 +8,6 @@
   "armijo_init_step": 1,
   "ls_eval_batches": 1,
   "normalize_step": false,
-  "weight_average": false,
   "global_warmup": 0,
   "inner_loop_warmup": 0,
   "condition_log": false

@@ -24,7 +24,7 @@ EasyLM/
 templates/
 ├── adam-template.sbatch (+)           # SLURM template for baseline optimizers
 ├── gn-template.sbatch (+)             # SLURM template for GN runs
-sweep.py (+)                           # Main experiment launcher
+scripts/run_experiment.py (+)           # Resolve and preview an experiment preset
 sweep_launcher.py (+)                  # Sweep launcher for hyperparameter tuning
 ```
 
@@ -39,38 +39,14 @@ sweep_launcher.py (+)                  # Sweep launcher for hyperparameter tunin
 | `llama_train_gn_layerwise.py` | Runs layer-wise GN and layer-wise GN-prox-linear methods. |
 
 ---
-### llama_train_gn Structure
-```text
-                 ┌─────────────────────┐
-                 │     params0, batch   │
-                 └──────────┬──────────┘
-                            │
-                            ▼
-                 ┌─────────────────────┐
-                 │    build_gn_model   │
-                 │                     │
-                 │ b = Jᵀg             │
-                 │ G(v) = JᵀHJv        │
-                 │ q(Δ)                │
-                 └──────────┬──────────┘
-                            │
-                         GNModel
-                            │
-                 ┌──────────┴──────────┐
-                 ▼                     ▼
-          ┌─────────────┐       ┌─────────────┐
-          │    Muon     │       │     CG      │
-          │ inner solve │       │ inner solve │
-          └──────┬──────┘       └──────┬──────┘
-                 │                     │
-                 └──────────┬──────────┘
-                            ▼
-                      candidate_params
-                            │
-                            ▼
-                         line search
-```
----
+### How full GN works
+
+The iterative solver (`train_step_gauss_newton`) and PCG (`train_step_cg`) use
+matrix-free Gauss–Newton products. The trainer forms a proposal, evaluates
+candidate step sizes on the line-search batch when search is enabled, and
+applies the accepted update. The raw proposal and the accepted parameters
+serve different roles in the next solve.
+
 ## Installation
 
 Clone the repository and install the required dependencies:
@@ -122,28 +98,45 @@ Example streaming dataset configuration:
 
 ## Running Experiments
 
-The repository supports both direct training commands and hyperparameter sweeps through `sweep.py` / `sweep_launcher.py`.
-
-### Baseline Optimizers (AdamW / Muon / SOAP)
-
-```bash
-python sweep.py \
-    --program='EasyLM.models.llama.llama_train' \
-    --optimizer.type='adamw'
-```
-
-### Full Gauss–Newton (GN)
+Preview the resolved commands locally with the preset launcher. These commands
+print the configuration without starting training.
 
 ```bash
-python sweep.py \
-    --program='EasyLM.models.llama.llama_train_gn' \
-    --gauss_newton=True
+python scripts/run_experiment.py adam
+python scripts/run_experiment.py gn_adam --inner_loop_iter=60
+python scripts/run_experiment.py pcg_jacobi
 ```
+
+Other GN presets include `gn_muon`, `gn_sgd`, `gn_rmsprop` and
+`pcg_interpolated`. See [the workflow](docs/tpu_workflow.md) for the launcher.
+The GN presets enable single-batch solves and backtracking. Raw trainer defaults
+are `gauss_newton=False`, `single_batch_inner=False`, `linesearch=False` and
+`armijo_linesearch=False`. A preset supplies additional required settings.
+
+### W&B history
+
+GN and CG still report validation metrics under `eval_*` and device telemetry
+under `tpu_*`. The outer training fields `accuracy`, `perplexity`, `gpu_memory`
+and `linear_model_loss` are omitted. With `--log_inner_steps=True`, GN retains
+`inner_loss` and `inner_quadratic_loss_improvement` on `inner_step` and omits
+`inner_gpu_memory`. Ordinary GN keeps `learning_rate`.
+
+| Former CG duplicate | Retained key |
+|---|---|
+| `learning_rate` | `adamw_learning_rate` |
+| `cg_gn_jacobi_gvp_count` | `cg_gn_jacobi_probes` |
+| `momentum_dir_norm` | `dir_norm` |
+
+Use `--log_linesearch_trials=True` to include the historical
+`ls_loss_improvement_*` fields on iterative GN runs. The default omits these
+fields while retaining `step_size`, all `gn_quad/*` diagnostics and the
+existing step and token axes. Rounded trial names can coincide at small
+scales. Acceptance uses the numerical candidate losses.
 
 ### Layer-wise Gauss–Newton
 
 ```bash
-python sweep.py \
+python sweep_launcher.py \
     --program='EasyLM.models.llama.llama_train_gn_layerwise'
 ```
 
