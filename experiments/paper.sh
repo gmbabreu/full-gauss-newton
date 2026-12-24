@@ -38,12 +38,13 @@ _paper_restart=("${_paper_long[@]}" --inner_loop_iter=50 --lr_sched=constant_wit
 paper_restart_002=("${_paper_restart[@]}" --inner_loop_lr=0.002)  # 4af6smmg
 paper_restart_004=("${_paper_restart[@]}" --inner_loop_lr=0.004)  # jdpnbwtv
 
-# K sweep. The B512 K60 curve uses g18 (WD 0). The separate g16 trial used WD 0.001.
+# B512 K sweep. Use g16 for matched decay and g18 for the original figure.
 _paper_b512=(--train_dataset_batch_size=512 --n_micro=1 --total_steps=1620
   --schedule_steps=2864 --log_freq=16 --eval_freq=16)
 _paper_k512=("${_paper_gn45[@]}" "${_paper_b512[@]}")
 paper_g41=("${_paper_k512[@]}" --inner_loop_iter=10  --optimizer_wd=0.001)  # kh8569vq
 paper_g42=("${_paper_k512[@]}" --inner_loop_iter=30  --optimizer_wd=0.001)  # zvoqtzgc
+paper_g16=("${_paper_k512[@]}" --inner_loop_iter=60  --optimizer_wd=0.001)  # cbuhv52a
 paper_g18=("${_paper_k512[@]}" --inner_loop_iter=60  --optimizer_wd=0)      # su0jni5u
 paper_g43=("${_paper_k512[@]}" --inner_loop_iter=120 --optimizer_wd=0.001)  # gd0vnt24
 paper_g44=("${_paper_k512[@]}" --inner_loop_iter=240 --optimizer_wd=0.001)

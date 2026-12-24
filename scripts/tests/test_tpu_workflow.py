@@ -133,12 +133,14 @@ class PresetTests(unittest.TestCase):
             decay = f.get('schedule_steps', f['optimizer.adamw_optimizer.lr_decay_steps'])
             self.assertEqual((int(f[experiment.BATCH]), int(f['total_steps']), int(decay)),
                              (batch, steps, horizon))
-        for runs, batch, horizon in [('41 42 18 43 44', 512, 2864), ('46 47 15 48 49', 2048, 716)]:
+        for runs, batch, horizon in [('41 42 16 43 44', 512, 2864), ('46 47 15 48 49', 2048, 716)]:
             for run, k in zip(runs.split(), (10, 30, 60, 120, 240)):
                 f = recipes['paper_g' + run]
                 self.assertEqual((int(f[experiment.BATCH]), int(f['schedule_steps']), int(f['inner_loop_iter'])),
                                  (batch, horizon, k))
-                self.assertEqual(float(f['optimizer_wd']), 0.001 if batch == 512 and k != 60 else 0)
+                self.assertEqual(float(f['optimizer_wd']), 0.001 if batch == 512 else 0)
+        self.assertEqual(recipes['paper_g18'], dict(recipes['paper_g16'], optimizer_wd='0'))
+        self.assertTrue(experiment.boolean_flag(recipes['paper_g16'], 'log_gn_quadratic'))
         for solver, key in [('adamgn', 'gn_damping_mu'), ('pcg', 'cg_damping_mu')]:
             for exponent in (2, 4, 6):
                 f = recipes[f'paper_{solver}_1em{exponent}']
@@ -194,6 +196,8 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(experiment.resolve('gn_sgd', [])['flags']['inner_loop_iter'], 200)
         for name in ('pcg_jacobi', 'pcg_interpolated'):
             f = experiment.resolve(name, [])['flags']
+            self.assertEqual(f['lr_sched'], 'global_cosine')
+            self.assertEqual(f['optimizer.adamw_optimizer.lr_sched'], 'cosine')
             self.assertEqual(f['cg_lambda_final'], -1)
             self.assertEqual(f['cg_lambda_ramp_steps'], 0)
             self.assertEqual(f['cg_lambda_batch_denominator'], 0)
