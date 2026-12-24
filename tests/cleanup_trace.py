@@ -54,6 +54,11 @@ def trace(root, *, p3=False, trials=False):
                     and ast.unparse(n.targets[0]) == name)
 
     main = function('main')
+    # Earlier revisions defined both helpers inside main.
+    optimizer_setup = [node for node in tree.body if isinstance(node, ast.ImportFrom)
+                       and node.module == 'EasyLM.gn_optimizers']
+    if not optimizer_setup:
+        optimizer_setup = [function('get_global_lr_sched'), function('build_optimizer')]
     branch = next(n for n in ast.walk(main) if isinstance(n, ast.If)
                   and ast.unparse(n.test) == "FLAGS.optimizer_type == 'cg'"
                   and any(isinstance(c, ast.Assign) and isinstance(c.targets[0], ast.Tuple)
@@ -100,7 +105,7 @@ def trace(root, *, p3=False, trials=False):
         flatten_dict=flatten_dict, unflatten_dict=unflatten_dict)
     for name in ('JaxRNG', 'cross_entropy_loss_and_accuracy_with_weight_decay', 'global_norm'):
         execute([function(name, utils)], legacy_ns)
-    execute([function('build_optimizer'), function('train_step_jvp')], legacy_ns)
+    execute([*optimizer_setup, function('train_step_jvp')], legacy_ns)
     matrix = jnp.linspace(-.3, .4, 12).reshape(3, 4)
     base = {'params': {'transformer': {'wte': {'embedding': matrix},
         'h': {'0': {'kernel': matrix}}}, 'lm_head': {'kernel': matrix}}}
@@ -156,6 +161,10 @@ def trace(root, *, p3=False, trials=False):
                    gn_damping_mu=damping, log_freq=2 if p3 else 1, log_inner_steps=log_inner,
                    log_gn_quadratic=True, log_update_balance=False, gauss_newton=True,
                    optimizer_type=solver, inner_sgd_momentum=mom, log_linesearch_trials=trials,
+                   lr_sched=schedule, inner_loop_lr=.0003 if p3 and solver != 'sgd' else .1,
+                   global_warmup=0., inner_loop_warmup=0., end_lr=0. if p3 else .005,
+                   inner_b1=b1, inner_b2=.95, inner_clip_gradient=0. if solver == 'sgd' else 1.,
+                   optimizer_wd=0. if solver == 'sgd' else .001,
                    single_batch_inner=True, weight_average=ema, weight_average_decay=.9,
                    linesearch=ls, fixed_step_size=fixed, normalize_step=False,
                    outer_weight_decay=0., armijo_linesearch=True, log_initial_eval=True,
@@ -180,7 +189,7 @@ def trace(root, *, p3=False, trials=False):
             for name in ('JaxRNG', 'cross_entropy_loss_and_accuracy',
                          'cross_entropy_loss_and_accuracy_with_weight_decay', 'global_norm'):
                 execute([function(name, utils)], ns)
-            for name in ('get_global_lr_sched', 'build_optimizer', 'microbatch_groups',
+            for name in ('microbatch_groups',
                          'weighted_microbatch_sum', 'iterative_gn_microbatch',
                          'train_step_gauss_newton', 'gn_quadratic_summary',
                          'measure_gn_quadratic', 'gn_quadratic_metrics',
@@ -188,11 +197,9 @@ def trace(root, *, p3=False, trials=False):
                          'run_linesearch', 'pull_ls_batches_and_baseline'):
                 execute([function(name)], ns)
             execute(setup, ns)
-            peak = .0003 if p3 and solver != 'sgd' else .1
-            lr = ns['get_global_lr_sched'](schedule, peak, 6 if p3 else 4, k, 0., 0., 0. if p3 else .005)
-            ns['lr_sched'] = lr
-            tx = ns['build_optimizer'](lr, b1, .95, 0. if solver == 'sgd' else 1.,
-                                       0. if solver == 'sgd' else .001, solver)
+            ns['schedule_steps'] = 6 if p3 else 4
+            execute([*optimizer_setup, assignment('lr_sched'), assignment('tayl_solver')], ns)
+            lr, tx = ns['lr_sched'], ns['tayl_solver']
 
             def logits(p, batch):
                 w = p['params']['transformer']['h']['0']['kernel'] if solver == 'muon' else p['w']

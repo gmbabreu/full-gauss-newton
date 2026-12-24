@@ -26,7 +26,6 @@ from transformers import AutoTokenizer
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.scipy.sparse.linalg import cg
 
-import optax
 
 from EasyLM.data import DatasetFactory, HuggingfaceDataset
 from EasyLM.training_progress import ProcessTiming, configure_wandb_run, resolve_progress
@@ -36,6 +35,7 @@ from EasyLM import update_geometry
 from EasyLM.condition_diagnostics import ConditionDiagnostics
 from EasyLM.training_resume import resume_companion_paths, validate_branch_parent
 from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.gn_optimizers import build_optimizer, get_global_lr_sched
 from EasyLM.optimizers import OptimizerFactory
 from EasyLM.jax_utils import (
     JaxRNG, JaxDistributedConfig, next_rng, match_partition_rules,
@@ -774,208 +774,17 @@ def main(argv):
         param_dtype=get_float_dtype_by_name(FLAGS.param_dtype),
     )
 
-    def get_global_lr_sched(method, lr, taylor_steps, inner_loop_iter, warmup, inner_warmup, end_lr):
-        if method == 'global_cosine':
-            decay_steps = taylor_steps*inner_loop_iter
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-            
-            schedule = optax.warmup_cosine_decay_schedule(
-                init_value=lr*0.1,
-                peak_value=lr,
-                warmup_steps=warmup,
-                decay_steps=decay_steps,
-                end_value=end_lr,
-            )
-        elif method == 'cosine_with_global_schedule':
-            decay_steps = taylor_steps
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-
-            if inner_warmup <= 1.0:
-                inner_warmup = int(inner_warmup*inner_loop_iter)
-            if isinstance(inner_warmup, tuple):
-                inner_warmup = int(inner_warmup[0])
-            
-            global_sched = optax.warmup_cosine_decay_schedule(
-                init_value=lr*0.1,
-                peak_value=lr,
-                warmup_steps=warmup,
-                decay_steps=decay_steps,
-                end_value=end_lr,
-            )
-            schedules = []
-            boundaries = []
-            for step in range(taylor_steps):
-                peak_lr = global_sched(step)
-                inner_sched = optax.warmup_cosine_decay_schedule(
-                    init_value=peak_lr*0.1,
-                    peak_value=peak_lr,
-                    warmup_steps=inner_warmup,
-                    decay_steps=inner_loop_iter,
-                    end_value=end_lr,
-                )
-                schedules.append(inner_sched)
-                boundaries.append(step*inner_loop_iter)
-
-            schedule = optax.join_schedules(schedules, boundaries)
-
-        elif method == 'constant_with_inner_cosine':
-            decay_steps = taylor_steps
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-
-            if inner_warmup <= 1.0:
-                inner_warmup = int(inner_warmup*inner_loop_iter)
-            if isinstance(inner_warmup, tuple):
-                inner_warmup = int(inner_warmup[0])
-
-            if warmup == 0:
-                init_value = lr
-            else:
-                init_value = lr*0.1
-            
-            global_sched = optax.warmup_constant_schedule(
-                init_value=init_value,
-                peak_value=lr,
-                warmup_steps=warmup,
-            )
-            schedules = []
-            boundaries = []
-            for step in range(taylor_steps):
-                peak_lr = global_sched(step)
-                inner_sched = optax.warmup_cosine_decay_schedule(
-                    init_value=peak_lr*0.1,
-                    peak_value=peak_lr,
-                    warmup_steps=inner_warmup,
-                    decay_steps=inner_loop_iter,
-                    end_value=end_lr,
-                )
-                schedules.append(inner_sched)
-                boundaries.append((step+1)*inner_loop_iter)
-
-            schedule = optax.join_schedules(schedules, boundaries[:-1])
-
-        elif method == 'constant':
-            schedule = optax.constant_schedule(lr)
-        else:
-            raise ValueError(f"Unknown global schedule method: {method}")
-
-        return schedule
-
-    def build_optimizer(lr_sched, b1, b2, grad_clip=None, wd=0.0, optimizer_type='adamw'):
-        if optimizer_type == 'adamw':
-            if grad_clip:
-                optimizer = optax.chain(
-                    optax.clip_by_global_norm(grad_clip),
-                    optax.adamw(
-                        learning_rate=lr_sched,
-                        b1=b1,
-                        b2=b2,
-                        mu_dtype=jnp.float32,
-                        weight_decay=wd
-                    )
-                )
-            else:
-                optimizer = optax.adamw(
-                    learning_rate=lr_sched,
-                    b1=b1,
-                    b2=b2,
-                    mu_dtype=jnp.float32,
-                    weight_decay=wd
-                )
-        elif optimizer_type == 'muon':
-            adamw_chain = optax.chain(
-                optax.clip_by_global_norm(grad_clip),
-                optax.adamw(
-                    learning_rate=lr_sched,
-                    weight_decay=wd,
-                    b1=b1,
-                    b2=b2,
-                    mu_dtype=jnp.float32,
-                ),
-            )
-
-            muon_chain = optax.chain(
-                optax.clip_by_global_norm(grad_clip),
-                optax.contrib.muon(
-                    learning_rate=lr_sched,
-                    adam_weight_decay=wd,
-                    adam_b1=b1,
-                    adam_b2=b2,
-                    mu_dtype=jnp.float32,
-                ),
-            )
-
-            transform_dict = {
-                'adamw': adamw_chain,
-                'muon':   muon_chain,
-            }
-
-            def create_param_selector(params):
-                """
-                Return a pytree (same structure as params) whose leaves are strings
-                ('adamw' or 'muon').
-                """
-                # 1) Flatten the nested param dict so we get name tuples -> arrays
-                flat_params = flatten_dict(params, sep='.')
-
-                # Define first and last layer parameter names
-                first_layer_keys = ['params.transformer.wte.embedding']
-                last_layer_keys = ['params.lm_head.kernel']
-
-                # 2) Build the selector tree
-                flat_selector = {}
-                for name_tuple, param in flat_params.items():
-                    # print(name_tuple)
-                    if name_tuple in first_layer_keys or name_tuple in last_layer_keys:
-                        # print(f"Assigning param '{name_tuple}' (shape={param.shape}) to ADAMW.")
-                        flat_selector[name_tuple] = 'adamw'
-                    else:
-                        # print(f"Assigning param '{name_tuple}' (shape={param.shape}) to MUON.")
-                        flat_selector[name_tuple] = 'muon'
-
-                # 3) Unflatten back to the original param-tree structure
-                selector_tree = unflatten_dict(flat_selector, sep='.')
-                return selector_tree
-
-        
-            optimizer = optax.multi_transform(transform_dict, create_param_selector)
-        elif optimizer_type == 'sgd':
-            if grad_clip:
-                raise ValueError(
-                    "Plain SGD requires inner_clip_gradient=0"
-                )
-            if wd != 0.0:
-                raise ValueError(
-                    "Plain SGD requires optimizer_wd=0"
-                )
-            optimizer = optax.sgd(
-                learning_rate=lr_sched,
-                momentum=FLAGS.inner_sgd_momentum,
-                nesterov=False,
-            )
-        elif optimizer_type == 'cg':
-            # CG doesn't use an optax optimizer at all -- inert placeholder
-            # so tayl_solver.init(...) still produces a validly-shaped opt_state.
-            optimizer = optax.set_to_zero()
-        return optimizer
-
     _, optimizer_info = OptimizerFactory.get_optimizer(FLAGS.optimizer)
     # Use the exact same learning-rate schedule as the regular AdamW path.
     adamw_lr_schedule = optimizer_info['learning_rate_schedule']
-    lr_sched = get_global_lr_sched(FLAGS.lr_sched, FLAGS.inner_loop_lr, schedule_steps, FLAGS.inner_loop_iter, FLAGS.global_warmup, FLAGS.inner_loop_warmup, FLAGS.end_lr)
-    tayl_solver = build_optimizer(lr_sched, FLAGS.inner_b1, FLAGS.inner_b2, FLAGS.inner_clip_gradient, FLAGS.optimizer_wd, FLAGS.optimizer_type)
+    lr_sched = get_global_lr_sched(
+        FLAGS.lr_sched, FLAGS.inner_loop_lr, schedule_steps, FLAGS.inner_loop_iter,
+        FLAGS.global_warmup, FLAGS.inner_loop_warmup, FLAGS.end_lr,
+    )
+    tayl_solver = build_optimizer(
+        lr_sched, FLAGS.inner_b1, FLAGS.inner_b2, FLAGS.inner_clip_gradient,
+        FLAGS.optimizer_wd, FLAGS.optimizer_type, inner_sgd_momentum=FLAGS.inner_sgd_momentum,
+    )
 
     # optimizer, optimizer_info = OptimizerFactory.get_optimizer(FLAGS.optimizer)
 
