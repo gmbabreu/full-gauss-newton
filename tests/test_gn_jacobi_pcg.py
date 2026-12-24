@@ -52,6 +52,7 @@ class TrainerSolveTest(unittest.TestCase):
                           target_tokens=jnp.array(self.targets), loss_masks=jnp.ones(5))
         # Independent analytic softmax GN, without differentiating trainer code.
         logits = self.features @ np.array(self.params['w'])
+        self.loss0 = np.mean(np.logaddexp(0, logits) - logits * (self.targets == 0))
         prob = 1 / (1 + np.exp(-logits))
         self.g = self.features.T @ (prob - (self.targets == 0)) / 5
         self.G = self.features.T @ ((prob * (1 - prob))[:, None] * self.features) / 5
@@ -124,6 +125,8 @@ class TrainerSolveTest(unittest.TestCase):
                 d = np.array(result[0]['w'] - self.params['w'])
                 self.assertAlmostEqual(float(metrics['gn_quad/d_G_d']), d @ self.G @ d, places=6)
                 self.assertAlmostEqual(float(metrics['gn_quad/g_dot_d']), self.g @ d, places=6)
+                expected_loss = self.loss0 + self.g @ d + .5 * d @ self.G @ d
+                self.assertAlmostEqual(float(metrics['gn_quad/inner_loss']), expected_loss, places=6)
                 self.assertEqual(int(metrics['cg_gn_jacobi_gvp_count']), 4)
                 self.assertAlmostEqual(float(metrics['cg_damping_mu']), .35, places=6)
 

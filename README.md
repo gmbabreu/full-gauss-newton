@@ -159,6 +159,12 @@ and `linear_model_loss` are omitted. With `--log_inner_steps=True`, GN retains
 `inner_loss` and `inner_quadratic_loss_improvement` on `inner_step` and omits
 `inner_gpu_memory`. Ordinary GN keeps `learning_rate`.
 
+For K sweeps, plot `gn_quad/inner_loss` against `total_tokens`. With
+`--log_gn_quadratic=True`, GN and PCG report the undamped solve-batch
+quadratic at the final proposal, before line-search scaling, on the same
+rows as `gn_quad/loss_improvement`. This works with `--log_inner_steps=False`.
+The optional `inner_loss` series still measures the iterate before each update.
+
 | Former CG duplicate | Retained key |
 |---|---|
 | `learning_rate` | `adamw_learning_rate` |

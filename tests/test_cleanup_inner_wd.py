@@ -58,6 +58,9 @@ def test_penalty_free_gradient_and_loss(micro, mu):
     for name in ('microbatch_groups', 'weighted_microbatch_sum', 'iterative_gn_microbatch'):
         load(name, ns)
     solve = jax.jit(load('train_step_gauss_newton', ns))
+    for name in ('gn_quadratic_summary', 'measure_gn_quadratic'):
+        load(name, ns)
+    measure = jax.jit(load('gn_quadratic_metrics', ns))
     tx = optax.adamw(.01, weight_decay=.001)
     actual = State.create(apply_fn=None, params={'w': p}, tx=tx)
     expected = p
@@ -67,7 +70,7 @@ def test_penalty_free_gradient_and_loss(micro, mu):
     g = J.T @ jax.grad(loss)(z)
     G = J.T @ jax.hessian(loss)(z) @ J
     key = jax.random.PRNGKey(17)
-    maxima = {'gradient': 0., 'quadratic': 0., 'parameters': 0., 'removed_penalty': 0.}
+    maxima = {'gradient': 0., 'quadratic': 0., 'parameters': 0., 'removed_penalty': 0., 'final_loss': 0.}
     for _ in range(10):
         d = (actual.params['w'] - p0).reshape(-1)
         gradient = (g + G @ d + mu * d).reshape(3, 4)
@@ -77,11 +80,18 @@ def test_penalty_free_gradient_and_loss(micro, mu):
         penalty = .01 * jnp.mean(d**2)
         maxima['removed_penalty'] = max(maxima['removed_penalty'], float(jnp.abs(legacy_loss - loss(z) - penalty)))
         np.testing.assert_allclose(legacy_loss - loss(z), penalty, atol=1e-7)
+        solve_key = key
         actual, key, metrics = solve(actual, {'w': p0}, key, batch, jnp.bool_(True))
         maxima['gradient'] = max(maxima['gradient'], float(jnp.max(jnp.abs(actual.last_grad['w'] - gradient))))
         maxima['quadratic'] = max(maxima['quadratic'], float(jnp.abs(metrics['linear_model_loss'] - expected_loss)))
         np.testing.assert_allclose(actual.last_grad['w'], gradient, atol=1e-6)
         np.testing.assert_allclose(metrics['linear_model_loss'], expected_loss, atol=1e-6)
+        # Even for K=1 the final diagnostic must use the updated displacement.
+        final_d = (actual.params['w'] - p0).reshape(-1)
+        final_loss = loss(z) + g @ final_d + .5 * final_d @ G @ final_d
+        logged = measure({'w': p0}, actual.params, solve_key, batch)['gn_quad/inner_loss']
+        maxima['final_loss'] = max(maxima['final_loss'], float(jnp.abs(logged - final_loss)))
+        np.testing.assert_allclose(logged, final_loss, atol=1e-6)
         d_expected = (expected - p0).reshape(-1)
         updates, expected_slots = tx.update(
             {'w': (g + G @ d_expected + mu * d_expected).reshape(3, 4)},

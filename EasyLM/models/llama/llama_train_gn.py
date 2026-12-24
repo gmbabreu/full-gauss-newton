@@ -282,7 +282,9 @@ def measure_gn_quadratic(logits_fn, logits_loss, params0, final_params):
     pullback = linear_transpose(jvp_fn, params0)
     gradient = pullback(logit_gradient)[0]
     g_direction = pullback(h_jd)[0]
-    return gn_quadratic_summary(direction, gradient, g_direction)
+    summary = gn_quadratic_summary(direction, gradient, g_direction)
+    summary['gn_quad/inner_loss'] = logits_loss(logits0) - summary['gn_quad/loss_improvement']
+    return summary
 
 
 def accepted_gn_comparison(metrics, base_params, updated_params, solve_batch,
@@ -953,7 +955,7 @@ def main(argv):
             model_rngs = rng_generator(LLaMAConfigurator.rng_keys())
             _, groups = microbatch_groups(
                 batch['input_tokens'].shape[0], FLAGS.n_micro, data_shards)
-            _, residual, base = iterative_gn_microbatch(
+            value, residual, base = iterative_gn_microbatch(
                 batch, groups, params0, final_params,
                 lambda p, mb: model.apply(
                     p, mb['input_tokens'], deterministic=False,
@@ -963,7 +965,9 @@ def main(argv):
                 jnp.bool_(True))
             direction = jax.tree.map(lambda p, p0: p - p0, final_params, params0)
             gd = jax.tree.map(lambda r, g: r - g, residual, base)
-            return gn_quadratic_summary(direction, base, gd)
+            summary = gn_quadratic_summary(direction, base, gd)
+            summary['gn_quad/inner_loss'] = value
+            return summary
         return measure_gn_quadratic(logits_fn, logits_loss, params0, final_params)
 
     def loss_fn(params, batch, rng):
@@ -1030,12 +1034,13 @@ def main(argv):
                     mb['loss_masks'], weight_decay=wd)[0]
 
             logits0_mb, jvp_fn_mb = linearize(f_mb, params0)
-            g0_mb = jax.grad(scalar_loss_mb)(logits0_mb)
-            return linear_transpose(jvp_fn_mb, params0)(g0_mb)[0]
+            # Reuse the solve-batch forward pass for Q(0).
+            loss0_mb, g0_mb = jax.value_and_grad(scalar_loss_mb)(logits0_mb)
+            return loss0_mb, linear_transpose(jvp_fn_mb, params0)(g0_mb)[0]
 
-        b_param = weighted_microbatch_sum(
+        loss0, b_param = weighted_microbatch_sum(
             batch_, groups, gradient_contribution,
-            jax.tree.map(jnp.zeros_like, params0))
+            (jnp.float32(0), jax.tree.map(jnp.zeros_like, params0)))
 
         # ── Adam EMA updates ──────────────────────────────────────────
         #
@@ -1260,13 +1265,15 @@ def main(argv):
             def measure_candidate():
                 # Measure the rounded, decayed candidate against pure data loss.
                 d = jax.tree.map(lambda p, p0: p - p0, new_params, params0)
-                return gn_quadratic_summary(d, b_param, apply_G(d))
+                summary = gn_quadratic_summary(d, b_param, apply_G(d))
+                summary['gn_quad/inner_loss'] = loss0 - summary['gn_quad/loss_improvement']
+                return summary
 
             diagnostic_metrics = jax.lax.cond(
                 outer_step % FLAGS.log_freq == 0,
                 measure_candidate,
                 lambda: {f'gn_quad/{name}': jnp.float32(jnp.nan) for name in (
-                    'g_dot_d', 'd_G_d', 'loss_improvement',
+                    'g_dot_d', 'd_G_d', 'loss_improvement', 'inner_loss',
                     'optimal_scaled_loss_improvement', 'final_relative_residual')},
             )
             metrics.update(diagnostic_metrics)
