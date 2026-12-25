@@ -33,7 +33,7 @@ def emit(wandb, *, rank=0, enabled=True, count=25, outer_steps=(0, 1), gn=True):
     setup, block = logging_blocks()
     namespace = dict(
         wandb=wandb, jax=SimpleNamespace(process_index=lambda: rank, device_get=lambda x: x),
-        log_inner_quadratic=gn, inner_quad={'gn_quad/loss_improvement': 0.125},
+        reuse_inner=False, measure_inner=gn, inner_quad={'gn_quad/loss_improvement': 0.125},
         FLAGS=SimpleNamespace(log_inner_steps=enabled, inner_loop_iter=count,
                               gauss_newton=gn, optimizer_type='adamw'),
         metrics=dict(relative_residual=0.25, linear_model_loss=1.0,

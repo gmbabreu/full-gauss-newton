@@ -840,7 +840,7 @@ def main(argv):
         return train_state, rng_generator(), metrics
 
 
-    def train_step_gauss_newton(train_state, params0, rng, batch, is_last_step):
+    def train_step_gauss_newton(train_state, params0, rng, batch, need_base, cached_base=None):
         rng_generator = JaxRNG(rng)
         batch = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
 
@@ -859,7 +859,7 @@ def main(argv):
             )
             return loss
 
-        def value_and_gradient(params0, params, is_last_step):
+        def value_and_gradient(params0, params):
             '''
             ∇θ [ L(y0) + g0·v + 1/2 v^T G0 v ]
             = g0 + H0 v
@@ -881,20 +881,20 @@ def main(argv):
             # Single pullback: J0^T (g0 + H0 v)
             jt_fn = linear_transpose(jvp_fn, params0) # primals just for shape/dtype
             (grad_params,) = jt_fn(jax.tree_util.tree_map(lambda a, b: a + b, g0, Hv))
+            loss = scalar_loss_on_logits(logits0) + jnp.sum(g0 * v) + 0.5 * jnp.sum(v * Hv)
+            if cached_base is not None:
+                base = jax.lax.cond(need_base, lambda: jt_fn(g0)[0], lambda: cached_base)
+                # Match measure_gn_quadratic's separate pullback, including rounding.
+                return loss, grad_params, global_norm(base), base, jt_fn(Hv)[0]
             b_norm = jax.lax.cond(
-                is_last_step,
+                need_base,
                 lambda: global_norm(jt_fn(g0)[0]),
                 lambda: jnp.float32(0.0),
             )
-
-            # quadratic loss on linear model
-            loss = scalar_loss_on_logits(logits0) + jnp.sum(g0 * v) + 0.5 * jnp.sum(v * Hv)
-
-
-            return (loss, 0), (grad_params, b_norm)
+            return loss, grad_params, b_norm, None, None
 
         if FLAGS.n_micro == 1:
-            (loss, accuracy), (grads, b_norm) = value_and_gradient(params0, train_state.params, is_last_step)
+            loss, grads, b_norm, base, gd = value_and_gradient(params0, train_state.params)
         else:
             model_rngs = rng_generator(LLaMAConfigurator.rng_keys())
             _, groups = microbatch_groups(
@@ -906,9 +906,17 @@ def main(argv):
                     rngs=model_rngs).logits,
                 lambda z, mb: cross_entropy_loss_and_accuracy(
                     z, mb['target_tokens'], mb['loss_masks'])[0],
-                is_last_step)
-            accuracy = 0
+                need_base)
+            if cached_base is not None:
+                base = jax.lax.cond(need_base, lambda fresh: fresh, lambda _: cached_base, base)
+                gd = jax.tree.map(lambda r, g: r - g, grads, base)
             b_norm = global_norm(base)
+
+        accuracy = 0
+        if cached_base is not None:
+            # The previous proposal is this step's input. Measure it before damping.
+            direction = jax.tree.map(lambda p, p0: p - p0, train_state.params, params0)
+            improvement = gn_quadratic_summary(direction, base, gd)['gn_quad/loss_improvement']
 
         if FLAGS.gn_damping_mu != 0.0:
             grads = jax.tree.map(
@@ -933,6 +941,8 @@ def main(argv):
             param_norm=global_norm(train_state.params),
             gpu_memory=get_gpu_memory()[0],
         )
+        if cached_base is not None:
+            return train_state, rng_generator(), metrics, base, improvement
         return train_state, rng_generator(), metrics
 
 
@@ -1360,11 +1370,19 @@ def main(argv):
         donate_argnums=(0, ),
     )
 
+    # These modes already enforce zero dropout and FCM. Never reuse across batches.
+    reuse_inner = (FLAGS.gauss_newton and FLAGS.log_inner_steps and FLAGS.single_batch_inner
+                   and (FLAGS.log_gn_quadratic or FLAGS.n_micro > 1) and FLAGS.inner_loop_iter > 1)
     if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+        inputs = (train_state_partition, train_state_partition.params, PS(), batch_partition, PS())
+        outputs = (train_state_partition, PS(), PS())
+        if reuse_inner:
+            inputs += (train_state_partition.params,)
+            outputs += (train_state_partition.params, PS())
         sharded_train_step = pjit(
             train_step_gauss_newton,
-            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS()),
-            out_shardings=(train_state_partition, PS(), PS()),
+            in_shardings=inputs,
+            out_shardings=outputs,
             # donate_argnums=(0, 1),
         )
     elif not FLAGS.gauss_newton:
@@ -2147,6 +2165,9 @@ def main(argv):
                 outer_params_before = train_state.params
                 do_gn_quadratic = FLAGS.log_gn_quadratic and step % FLAGS.log_freq == 0
                 log_inner_quadratic = FLAGS.gauss_newton and FLAGS.log_inner_steps
+                if reuse_inner:
+                    cached_base = train_state.params  # Shape placeholder until the first pullback.
+                    inner_rows = []
                 for i in range(FLAGS.inner_loop_iter):
                     if FLAGS.single_batch_inner:
                         batch_, dataset_metrics_ = single_batch_, single_dataset_metrics_
@@ -2158,14 +2179,18 @@ def main(argv):
                     )
                     if i == 0 and do_condition:
                         condition_batch = batch
-                    is_last_step = jnp.bool_(
-                        FLAGS.log_inner_steps or (i + 1) == FLAGS.inner_loop_iter
-                    )
-                    if log_inner_quadratic or (do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter):
+                    last = i + 1 == FLAGS.inner_loop_iter
+                    measure_inner = log_inner_quadratic and (not reuse_inner or last)
+                    if measure_inner or (do_gn_quadratic and last):
                         gn_quadratic_rng = sharded_rng
-                    if FLAGS.gauss_newton:
+                    if reuse_inner:
+                        inner_state, sharded_rng, metrics, cached_base, improvement = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, jnp.bool_(i == 0), cached_base)
+                        if i:
+                            inner_rows[-1]['inner_quadratic_loss_improvement'] = improvement
+                    elif FLAGS.gauss_newton:
                         inner_state, sharded_rng, metrics = sharded_train_step(
-                            inner_state, train_state.params, sharded_rng, batch, is_last_step
+                            inner_state, train_state.params, sharded_rng, batch, jnp.bool_(FLAGS.log_inner_steps or last)
                         )
                     else:
                         inner_state, sharded_rng, metrics = sharded_train_step(
@@ -2173,27 +2198,35 @@ def main(argv):
                         )
                     if (i + 1) == 1 or (i + 1) % 100 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
-                    if log_inner_quadratic:
+                    if measure_inner:
                         inner_quad = sharded_gn_quadratic_metrics(
                             train_state.params, inner_state.params, gn_quadratic_rng, batch)
                     if FLAGS.log_inner_steps:
                         log_metrics = {'inner_step': step * FLAGS.inner_loop_iter + i}
                         if i == 0 or (i + 1) % 10 == 0 or (i + 1) == FLAGS.inner_loop_iter:
-                            log_metrics['inner_relative_residual'] = float(metrics['relative_residual'])
-                        if log_inner_quadratic:
-                            log_metrics['inner_quadratic_loss_improvement'] = float(
-                                inner_quad['gn_quad/loss_improvement'])
-                        log_metrics['inner_loss'] = float(metrics['linear_model_loss'])
+                            log_metrics['inner_relative_residual'] = metrics['relative_residual']
+                        if measure_inner:
+                            log_metrics['inner_quadratic_loss_improvement'] = inner_quad['gn_quad/loss_improvement']
+                        log_metrics['inner_loss'] = metrics['linear_model_loss']
                         log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
                         log_metrics['inner_param_norm'] = metrics['param_norm']
                         if not FLAGS.gauss_newton:
                             log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
                         log_metrics['inner_learning_rate'] = metrics['learning_rate']
-                        wandb.log(jax.device_get(log_metrics), commit=True)
+                        if reuse_inner:
+                            inner_rows.append(log_metrics)
+                        if not reuse_inner or last:
+                            for row in jax.device_get(inner_rows if reuse_inner else [log_metrics]):
+                                for name in ('inner_loss', 'inner_relative_residual', 'inner_quadratic_loss_improvement'):
+                                    if name in row:
+                                        row[name] = float(row[name])
+                                wandb.log(row, commit=True)
                     if FLAGS.weight_average and not FLAGS.linesearch:
                         alpha = FLAGS.weight_average_decay
                         ema = jax.tree_util.tree_map(lambda x, y: alpha*x + (1-alpha)*y, ema, inner_state.params)
 
+                if reuse_inner:
+                    del cached_base, inner_rows
                 if do_gn_quadratic:
                     if not log_inner_quadratic:
                         inner_quad = sharded_gn_quadratic_metrics(
