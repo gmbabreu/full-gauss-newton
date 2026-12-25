@@ -9,7 +9,6 @@
     "lr_sched": "constant",
     "inner_sgd_momentum": 0,
     "inner_clip_gradient": 0,
-    "inner_loop_wd": 0,
     "optimizer_wd": 0
   }
 }

@@ -27,7 +27,11 @@ def execute(nodes, namespace, *, loop=False):
         nodes = [ast.For(target=ast.Name(id='_once', ctx=ast.Store()),
                          iter=ast.Tuple(elts=[ast.Constant(0)], ctx=ast.Load()),
                          body=nodes, orelse=[])]
-    exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
+    class BindState(ast.NodeTransformer):
+        def visit_Nonlocal(self, node):
+            return ast.copy_location(ast.Global(names=node.names), node)
+    module = BindState().visit(ast.Module(body=nodes, type_ignores=[]))
+    exec(compile(ast.fix_missing_locations(module),
                  str(TRAINER), 'exec'), namespace)
 
 
@@ -61,7 +65,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             cg_interpolation_lambda=1., cg_lambda_batch_denominator=0,
             cg_lambda_final=-1., fixed_step_size=fixed, armijo_linesearch=armijo,
             armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=7,
-            ls_eval_batches=2)
+            ls_eval_batches=2, ls_reuse_lag=0)
         if restricted:
             setattr(flags, *restricted)
         # Paired targets, unequal sequence mask lengths, and one all-masked row.
@@ -109,7 +113,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return (candidate, m + 1, v + 2, x + 3, count + 1,
                     jax.random.split(rng)[0], quadratic(base, candidate, rng, batch))
 
-        def gn_solver(state, base, rng, batch, wd, last):
+        def gn_solver(state, base, rng, batch, last):
             return state.replace(params=candidate, opt_state=9), jax.random.split(rng)[0], {}
 
         def pull(kind):
@@ -117,7 +121,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return ls[(len(pulls) - 1) % len(ls)], {}
 
         # Use the actual source's local helpers and scheduling gates.
-        ns.update(microbatched_loss_fn=counted_loss,
+        ns.update(microbatched_loss_fn=counted_loss, ls_reused_tokens=0,
                   geometry_exported=exported,
                   geometry_captures=captures,
                   capture_update_geometry=lambda *args: captures.append(args),
@@ -150,7 +154,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             warnings.simplefilter('always')
             execute(main.body[gate_index:gate_index + 2] + [schedule], ns)
             execute([function('run_linesearch'), function('pull_ls_batches_and_baseline')], ns)
-            execute(branch.body if solver == 'cg' else branch.orelse[0].orelse, ns, loop=True)
+            execute(branch.body if solver == 'cg' else branch.orelse, ns, loop=True)
         return ns, evaluations, pulls, records, caught, loss, solve
 
     def test_accepted_scale_and_actual_losses_reuse_candidate(self):

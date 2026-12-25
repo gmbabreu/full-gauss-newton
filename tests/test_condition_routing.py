@@ -388,7 +388,7 @@ class ConditionRoutingTest(unittest.TestCase):
             and any(isinstance(target, ast.Name)
                     and target.id == 'condition_batch' for target in node.targets)
             and isinstance(node.value, ast.Name) and node.value.id == 'batch']
-        self.assertEqual(len(retained_batches), 3)
+        self.assertEqual(len(retained_batches), 2)  # CG and fixed-K GN
         for assignment in retained_batches:
             branch = parents[assignment]
             while not isinstance(branch, ast.If):

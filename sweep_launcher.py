@@ -1,7 +1,6 @@
 import sys
 import itertools
 import os
-import re
 
 from EasyLM.cg_resume import resolve_resume
 
@@ -56,45 +55,6 @@ def selected_value(config, static_flags, name):
                  if arg.startswith(prefix)), None)
 
 
-def get_latest_checkpoint(directory_path):
-    """
-    Returns the full path to the streaming_train_state file with the highest numerical suffix.
-
-    Parameters:
-    - directory_path (str): The path to the directory to search.
-
-    Returns:
-    - str or None: Full path to the latest streaming_train_state file, or None if not found.
-    """
-    try:
-        # List all files in the directory
-        files = os.listdir(directory_path)
-    except FileNotFoundError:
-        print(f"Directory not found: {directory_path}")
-        return None
-    except PermissionError:
-        print(f"Permission denied to access: {directory_path}")
-        return None
-
-    # Regex pattern to match 'streaming_train_state_<number>'
-    pattern = re.compile(r'^streaming_train_state_(\d+)$')
-
-    streaming_files = []
-    for file in files:
-        match = pattern.match(file)
-        if match:
-            number = int(match.group(1))
-            streaming_files.append((number, file))
-
-    if not streaming_files:
-        print("No streaming_train_state files found.")
-        return None
-
-    # Find the file with the highest numerical suffix
-    max_number, max_file = max(streaming_files, key=lambda x: x[0])
-
-    # Return the full path to the file
-    return max_number, os.path.join(directory_path, max_file)
 
 
 

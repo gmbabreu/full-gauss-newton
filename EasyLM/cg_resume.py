@@ -144,6 +144,13 @@ def validate_flags(saved, current):
     # Normalize the shared flag to the legacy field for old checkpoint bundles.
     for config in (saved, current):
         config['cg_n_micro'] = config.pop('n_micro', 0) or config.get('cg_n_micro', 1)
+    if saved.get('adaptive_inner_loop', False) or current.get('adaptive_inner_loop', False):
+        raise ValueError('Adaptive inner-loop configuration is no longer supported')
+    # Retired GN flags had no trajectory effect in the fixed-K/CG paths.
+    # Keep old checkpoint metadata comparable with the smaller config.
+    retired = {'adaptive_inner_loop', 'gradient_accumulation_steps', 'parameter_wd',
+               'outer_loop_method', 'redo_gn', 'log_all_worker', 'ls_lambdas',
+               'armijo_alpha', 'load_llama_config', 'update_llama_config'}
     # Everything is trajectory-affecting unless explicitly operational/reporting.
     ignored = {'cg_resume_state', 'load_dataset_state', 'wandb_run_id', 'wandb_dir',
         'wandb_project', 'wandb_entity', 'output_dir', 'tmp_dir', 'experiment_id',
@@ -151,7 +158,7 @@ def validate_flags(saved, current):
         'checkpointer', 'param_count', 'param_count_nonembed', 'training_progress',
         'log_time_offset_s'}
     changed = sorted(k for k in set(saved) | set(current)
-                     if k not in ignored
+                     if k not in ignored and k not in retired
                      and not k.startswith(('condition_', 'spectrum_'))
                      and saved.get(k) != current.get(k))
     if changed:

@@ -56,6 +56,14 @@ class RecoveryTests(unittest.TestCase):
                        spectrum_check_every=8)
         cg.validate_flags(saved, current)
 
+    def test_resume_with_retired_fixed_solve_flags(self):
+        saved = {'optimizer_type': 'cg', 'adaptive_inner_loop': False,
+                 'gradient_accumulation_steps': 1, 'armijo_alpha': 1,
+                 'load_llama_config': ''}
+        cg.validate_flags(saved, {'optimizer_type': 'cg'})
+        with self.assertRaisesRegex(ValueError, 'Adaptive'):
+            cg.validate_flags(dict(saved, adaptive_inner_loop=True), {'optimizer_type': 'cg'})
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

@@ -280,14 +280,14 @@ def test_actual_trainer_capture_one_raw_product_and_original_base(tmp_path):
 
 
 @pytest.mark.parametrize('override', [
-    {'single_batch_inner': False}, {'adaptive_inner_loop': True},
+    {'single_batch_inner': False},
     {'normalize_step': True}, {'outer_momentum_beta': .1}, {'outer_weight_decay': .1},
     {'gauss_newton': False}, {'optimizer_type': 'soap'}, {'inner_loop_iter': 0},
     {'load_checkpoint': 'trainstate::checkpoint'}, {'cg_resume_state': 'resume'},
 ])
 def test_export_restrictions(override):
     flags = NS(export_update_geometry=True, single_batch_inner=True,
-               adaptive_inner_loop=False, normalize_step=False, outer_momentum_beta=0.,
+               normalize_step=False, outer_momentum_beta=0.,
                outer_weight_decay=0., gauss_newton=True, optimizer_type='adamw',
                inner_loop_iter=3, cg_maxiter=5, log_freq=50,
                load_checkpoint='trainstate_params::checkpoint', cg_resume_state='')
@@ -306,7 +306,7 @@ def test_export_restrictions(override):
                                  'fcm_min_ratio', 'fcm_max_ratio'])
 def test_zero_dropout_required_even_when_quadratic_logging_disabled(field):
     guard = next(node for node in ast.walk(function('main')) if isinstance(node, ast.If)
-                 and ast.unparse(node.test) == 'FLAGS.log_gn_quadratic or FLAGS.export_update_geometry')
+                 and ast.unparse(node.test).startswith('FLAGS.log_gn_quadratic or FLAGS.export_update_geometry'))
     with pytest.raises(ValueError, match='zero dropout and FCM'):
         execute([guard], dict(FLAGS=NS(log_gn_quadratic=False, export_update_geometry=True),
                               llama_config=NS(**{field: .1})))

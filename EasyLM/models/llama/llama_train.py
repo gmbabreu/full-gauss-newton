@@ -119,9 +119,7 @@ def count_params(params):
         total_count += jnp.prod(jnp.array(param_value.size))
         if not is_embedding_param(param_name[-1].key, param_value):
             non_embedding_count += jnp.prod(jnp.array(param_value.size))
-            print(param_name[-5:], is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        else:
-            print(param_name, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
+
     # print(non_embedding_count)
     return total_count, non_embedding_count
 
@@ -372,11 +370,6 @@ def main(argv):
                       f'path={output_dir}/streaming_train_state{suffix}', flush=True)
     
 
-    def shard_batch(batch, num_devices):
-        # Shard each tensor along the first axis
-        sharded = {k: np.array_split(v, num_devices) for k, v in batch.items()}
-        # Group the shards for each device into a list of dictionaries
-        return [{k: sharded[k][i] for k in batch} for i in range(num_devices)]
 
 
     mesh = LLaMAConfigurator.get_jax_mesh(FLAGS.mesh_dim)
