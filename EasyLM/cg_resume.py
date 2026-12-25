@@ -146,6 +146,14 @@ def validate_flags(saved, current):
         config['cg_n_micro'] = config.pop('n_micro', 0) or config.get('cg_n_micro', 1)
     if saved.get('adaptive_inner_loop', False) or current.get('adaptive_inner_loop', False):
         raise ValueError('Adaptive inner-loop configuration is no longer supported')
+    # Older CG runs used the grid by default. Resume only a verified
+    # backtracking run, for which the old grid length never had an effect.
+    for config in (saved, current):
+        if config.setdefault('normalize_step', False) is not False:
+            raise ValueError('Cannot resume normalize_step=True with the current trainer')
+        if config.get('armijo_linesearch') is not True:
+            raise ValueError('CG recovery requires armijo_linesearch=True in both configurations')
+        config.pop('ls_range', None)
     # Retired GN flags had no trajectory effect in the fixed-K/CG paths.
     # Keep old checkpoint metadata comparable with the smaller config.
     retired = {'adaptive_inner_loop', 'gradient_accumulation_steps', 'parameter_wd',
@@ -156,7 +164,7 @@ def validate_flags(saved, current):
         'wandb_project', 'wandb_entity', 'output_dir', 'tmp_dir', 'experiment_id',
         'notes', 'logger', 'log_all_worker', 'save_model_freq', 'save_milestone_freq',
         'checkpointer', 'param_count', 'param_count_nonembed', 'training_progress',
-        'log_time_offset_s'}
+        'log_time_offset_s', 'log_linesearch_trials'}
     changed = sorted(k for k in set(saved) | set(current)
                      if k not in ignored and k not in retired
                      and not k.startswith(('condition_', 'spectrum_'))

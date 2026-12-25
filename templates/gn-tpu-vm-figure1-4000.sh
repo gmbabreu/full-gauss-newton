@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproduce Figure-1-style curve with full Gauss-Newton on a Cloud TPU VM.
+# Full GN with backtracking on a Cloud TPU VM. The old grid run used different scales.
 # This script runs for 4,000 GN outer-loop steps (not early-stopping at target loss).
 #
 # Usage (on TPU VM host):
@@ -51,7 +51,8 @@ python sweep_launcher.py \
   --weight_average=True \
   --weight_average_decay=0.999 \
   --linesearch=True \
-  --ls_range=5 \
+  --single_batch_inner=True \
+  --armijo_linesearch=True \
   --gauss_newton=True \
   --target_loss=0.0 \
   --tokenizer='google-t5/t5-base' \
@@ -75,4 +76,4 @@ python sweep_launcher.py \
   --checkpointer.save_optimizer_state=True \
   --wandb_project='full-gn-figure1-repro' \
   --output_dir="${OUTPUT_DIR}" \
-  --notes='Figure1 reproduction: Full GN 45M, 4000 steps'
+  --notes='Full GN 45M with backtracking, 4000 steps'

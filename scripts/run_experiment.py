@@ -24,6 +24,16 @@ def read(name):
     return json.loads((PRESETS / (name + '.json')).read_text())
 
 
+def boolean_flag(flags, key):
+    # Raw --key=value overrides are strings even when the preset value is Boolean.
+    value = str(flags.get(key, False)).lower()
+    if value in ('true', '1', 't', 'y', 'yes'):
+        return True
+    if value in ('false', '0', 'f', 'n', 'no'):
+        return False
+    raise ValueError(f'Invalid Boolean for {key}: {value}')
+
+
 def resolve(preset, overrides):
     if preset not in choices():
         raise ValueError('Choose a preset: ' + ', '.join(choices()))
@@ -49,6 +59,11 @@ def resolve(preset, overrides):
             raise ValueError('Conflicting explicit training batch sizes')
     flags.update(explicit)
     if spec['program'] == 'EasyLM.models.llama.llama_train_gn':
+        if boolean_flag(flags, 'normalize_step'):
+            raise ValueError('normalize_step=True was retired. Use the legacy revision for normalized runs.')
+        if ((boolean_flag(flags, 'linesearch') or flags.get('optimizer_type') == 'cg')
+                and not boolean_flag(flags, 'armijo_linesearch')):
+            raise ValueError('Grid search was retired. Set --armijo_linesearch=True for backtracking.')
         adaptive = flags.pop('adaptive_inner_loop', False)
         if str(adaptive).lower() not in ('false', '0'):
             raise ValueError('adaptive_inner_loop=True was retired; use a fixed inner_loop_iter')

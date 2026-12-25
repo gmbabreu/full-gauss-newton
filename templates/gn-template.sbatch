@@ -1,6 +1,6 @@
 #! /bin/bash
 
-# This is the example script to pretrain a 45M LLaMA model with Gauss Newton.
+# 45M full GN example with backtracking. The historical grid recipe used different scales.
 
 #SBATCH -J gn-45m
 #SBATCH -o printouts/gn-45m/%A_%a.out
@@ -56,7 +56,8 @@ python sweep_launcher.py \
     --weight_average=True \
     --weight_average_decay=0.999 \
     --linesearch=True \
-    --ls_range=5 \
+    --single_batch_inner=True \
+    --armijo_linesearch=True \
     --tokenizer='google-t5/t5-base' \
     --train_dataset.type='huggingface' \
     --train_dataset.text_processor.fields='text' \

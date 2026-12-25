@@ -1,6 +1,6 @@
 # The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton
 
-This repository accompanies the paper **“[The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton](https://arxiv.org/abs/2510.09378)” (Abreu et al., 2025)**. It builds off of the [EasyLM](https://github.com/young-geng/EasyLM) framework to support full and layer-wise **Gauss–Newton (GN)** preconditioning, as well as a prox-linear variant, to study the performance limits of second-order optimization in transformer-based language models.
+This repository accompanies the paper **“[The Potential of Second-Order Optimization for LLMs: A Study with Full Gauss-Newton](https://arxiv.org/abs/2510.09378)” (Abreu et al., 2025)**. It builds off of the [EasyLM](https://github.com/young-geng/EasyLM) framework to support full **Gauss–Newton (GN)** preconditioning, as well as a prox-linear variant, to study the performance limits of second-order optimization in transformer-based language models.
 
 ---
 
@@ -13,18 +13,16 @@ EasyLM/
 ├── data.py (*)                         # Modified to handle option for pretokenized dataset
 ├── gcs_utils.py (+)                   # Utilities for checkpoint/data storage
 ├── jax_utils.py (*)                   # Additional JAX/training utilities
-├── layerwise_utils.py (+)             # Utilities for layer-wise GN computations
 ├── models/llama/
 │   ├── llama_model.py (*)             # Added configs for 45M and 150M models
 │   ├── llama_train.py (*)             # Baseline training: AdamW, Muon, SOAP
 │   ├── llama_train_gn.py (+)          # Full GN and GN-prox-linear methods
-│   ├── llama_train_gn_layerwise.py (+)# Layer-wise GN and GN-prox-linear
 ├── optimizers.py (*)                  # Modified to include additional baselines
 ├── pretokenize.py (+)                 # Data preprocessing and tokenization
 templates/
 ├── adam-template.sbatch (+)           # SLURM template for baseline optimizers
 ├── gn-template.sbatch (+)             # SLURM template for GN runs
-sweep.py (+)                           # Main experiment launcher
+scripts/run_experiment.py (+)           # Resolve and preview an experiment preset
 sweep_launcher.py (+)                  # Sweep launcher for hyperparameter tuning
 ```
 
@@ -36,41 +34,16 @@ sweep_launcher.py (+)                  # Sweep launcher for hyperparameter tunin
 |---|---|
 | `llama_train.py` | Runs baseline optimizers (AdamW, Muon, SOAP). |
 | `llama_train_gn.py` | Runs full Gauss–Newton (GN) and GN-prox-linear methods. |
-| `llama_train_gn_layerwise.py` | Runs layer-wise GN and layer-wise GN-prox-linear methods. |
 
 ---
-### llama_train_gn Structure
-```text
-                 ┌─────────────────────┐
-                 │     params0, batch   │
-                 └──────────┬──────────┘
-                            │
-                            ▼
-                 ┌─────────────────────┐
-                 │    build_gn_model   │
-                 │                     │
-                 │ b = Jᵀg             │
-                 │ G(v) = JᵀHJv        │
-                 │ q(Δ)                │
-                 └──────────┬──────────┘
-                            │
-                         GNModel
-                            │
-                 ┌──────────┴──────────┐
-                 ▼                     ▼
-          ┌─────────────┐       ┌─────────────┐
-          │    Muon     │       │     CG      │
-          │ inner solve │       │ inner solve │
-          └──────┬──────┘       └──────┬──────┘
-                 │                     │
-                 └──────────┬──────────┘
-                            ▼
-                      candidate_params
-                            │
-                            ▼
-                         line search
-```
----
+### How full GN works
+
+The iterative solver (`train_step_gauss_newton`) and PCG (`train_step_cg`) use
+matrix-free Gauss–Newton products. The trainer forms a proposal, evaluates
+candidate step sizes on the line-search batch when search is enabled, and
+applies the accepted update. The raw proposal and the accepted parameters
+serve different roles in the next solve.
+
 ## Installation
 
 Clone the repository and install the required dependencies:
@@ -122,30 +95,97 @@ Example streaming dataset configuration:
 
 ## Running Experiments
 
-The repository supports both direct training commands and hyperparameter sweeps through `sweep.py` / `sweep_launcher.py`.
-
-### Baseline Optimizers (AdamW / Muon / SOAP)
-
-```bash
-python sweep.py \
-    --program='EasyLM.models.llama.llama_train' \
-    --optimizer.type='adamw'
-```
-
-### Full Gauss–Newton (GN)
+Preview the resolved commands locally with the preset launcher. These commands
+print the configuration without starting training.
 
 ```bash
-python sweep.py \
-    --program='EasyLM.models.llama.llama_train_gn' \
-    --gauss_newton=True
+python scripts/run_experiment.py adam
+python scripts/run_experiment.py gn_adam --inner_loop_iter=60
+python scripts/run_experiment.py pcg_jacobi
 ```
 
-### Layer-wise Gauss–Newton
+Other GN presets include `gn_muon`, `gn_sgd`, `gn_rmsprop` and
+`pcg_interpolated`. See [the workflow](docs/tpu_workflow.md) for the launcher.
+The GN presets enable single-batch solves and backtracking. Raw trainer defaults
+are `gauss_newton=False`, `single_batch_inner=False`, `linesearch=False` and
+`armijo_linesearch=False`. Raw commands that enable line search must pass
+`--armijo_linesearch=True`. CG requires this even with a fixed scale or
+`--linesearch=False` because it always evaluates candidates. Ordinary GN
+without line search can omit the selector. For the default quadratic
+diagnostics, use `--single_batch_inner=True`.
+
+### Promises and Pitfalls of Second Order Optimization
+
+[Paper recipes](experiments/paper.sh) supply the preset and overrides as Bash
+arrays. From the repository root, preview one locally with either command.
 
 ```bash
-python sweep.py \
-    --program='EasyLM.models.llama.llama_train_gn_layerwise'
+source experiments/paper.sh
+python3 scripts/run_experiment.py "${paper_g23[@]}"
+bash scripts/tpu.sh 1 run "${paper_g23[@]}" --dry-run
 ```
+
+| Experiment | Arrays |
+|---|---|
+| 45M AdamW and Adam-GN, including fidelity and transfer | `paper_a5`, `paper_g23` |
+| 150M AdamW and Adam-GN | `paper_adam150`, `paper_gn150` |
+| 45M K = 10, 30, 60, 120, 240 at B512 with matched decay | `paper_g41`, `paper_g42`, `paper_g16`, `paper_g43`, `paper_g44` |
+| Same K order at B2048 | `paper_g46`, `paper_g47`, `paper_g15`, `paper_g48`, `paper_g49` |
+| 150M damping, μ = 10⁻², 10⁻⁴, 10⁻⁶ | `paper_adamgn_1em2`, `paper_pcg_1em2` and their `1em4`, `1em6` variants |
+| 150M cosine restarted per solve | `paper_restart_002`, `paper_restart_004` |
+| 45M inner trajectories | `paper_inner_adam`, `paper_inner_rmsprop`, `paper_inner_sgd`, `paper_inner_msgd` |
+| 45M ten-pass replay | `paper_replay_adam`, `paper_replay_gn` |
+| Historical B720 commands | `paper_adam50`, `paper_muon` (8-device mesh), `paper_long_pcg` |
+
+The recipes use the original warmup checkpoints and require bucket access for
+training. W&B IDs in comments identify source runs. The launcher creates fresh
+IDs. The inner Adam recipe uses g23 with K = 256 and inner logging enabled.
+The solver commands alone cannot identify the exact appendix checkpoints.
+
+For warmup-inclusive plots, 45M `total_tokens` already includes 50,331,648.
+These 150M recipes preserve the historical zero origin, so add 150,011,904 once
+for those plots. Use the raw 150M counter for efficiency from the checkpoint.
+
+For the original B512 figure, use `paper_g18` at K = 60 (`optimizer_wd=0`).
+`paper_g16` matches the other four runs at `0.001`. Before updating the figure,
+verify that g16 has both `eval_loss` and `gn_quad/loss_improvement` at matching
+`total_tokens` and use the same run in both panels.
+
+### W&B history
+
+GN and CG still report validation metrics under `eval_*` and device telemetry
+under `tpu_*`. The outer training fields `accuracy`, `perplexity`, `gpu_memory`
+and `linear_model_loss` are omitted. With `--log_inner_steps=True`, GN retains
+`inner_loss` and `inner_quadratic_loss_improvement` on `inner_step` and omits
+`inner_gpu_memory`. Ordinary GN keeps `learning_rate`.
+
+For K sweeps, plot `gn_quad/inner_loss` against `total_tokens`. With
+`--log_gn_quadratic=True`, GN and PCG report the undamped solve-batch
+quadratic at the final proposal, before line-search scaling, on the same
+rows as `gn_quad/loss_improvement`. This works with `--log_inner_steps=False`.
+The optional `inner_loss` series still measures the iterate before each update.
+
+| Former CG duplicate | Retained key |
+|---|---|
+| `learning_rate` | `adamw_learning_rate` |
+| `cg_gn_jacobi_gvp_count` | `cg_gn_jacobi_probes` |
+| `momentum_dir_norm` | `dir_norm` |
+
+Use `--log_linesearch_trials=True` to include the historical
+`ls_loss_improvement_*` fields on iterative GN runs. The default omits these
+fields while retaining `step_size`, all `gn_quad/*` diagnostics and the
+existing step and token axes. Rounded trial names can coincide at small
+scales. Acceptance uses the numerical candidate losses.
+
+### Replaying earlier experiments
+
+The [pre-cleanup revision](https://github.com/gmbabreu/full-gauss-newton/tree/b64909e55c49aa2178be453b144aee02c6d6cb92)
+contains the standalone `EasyLM.models.llama.llama_train_gn_layerwise` trainer,
+normalized directions (`--normalize_step=True`) and the alternative grid
+(`--armijo_linesearch=False` with `--ls_range`). Use that revision and the
+original command for those experiments. Current code rejects normalized runs
+and ambiguous search requests. It still accepts the old grid length as
+inactive metadata on supported runs. Hyperparameter sweeps are unchanged.
 
 Example SLURM templates are provided in `templates/` for multi-node or cluster execution.
 
@@ -221,7 +261,7 @@ python sweep_launcher.py \
 
 ## 150M Full Gauss–Newton Run
 
-This reproduces the main GN experiment from Figure 1 of the paper.
+This example uses single-batch GN with backtracking. The historical grid recipe used a different set of candidate scales.
 
 Before running:
 
@@ -268,7 +308,8 @@ python sweep_launcher.py \
     --inner_clip_gradient=1 \
     --weight_average=False \
     --linesearch=True \
-    --ls_range=10 \
+    --single_batch_inner=True \
+    --armijo_linesearch=True \
     --log_inner_steps=False \
     --tokenizer='google-t5/t5-base' \
     --train_dataset.type='huggingface' \
@@ -290,7 +331,7 @@ python sweep_launcher.py \
     --wandb_entity='<WANDB_ENTITY>' \
     --wandb_dir='/tmp' \
     --output_dir='<OUTPUT_DIR>/gn_150m' \
-    --notes='GN 150M bsz=240M lr=0.003 wd=0.01 fig1' \
+    --notes='GN 150M with backtracking lr=0.003' \
     --gauss_newton=True \
     --reset_start=False
 ```
@@ -303,7 +344,7 @@ Experiments are conducted on:
 
 - **45M- and 150M-parameter LLaMA models**
 - **C4 dataset**
-- AdamW, Muon, SOAP, Full GN, and Layer-wise GN optimizers
+- AdamW, Muon, SOAP and full GN optimizers
 
 For exact hyperparameters and setup details, see Appendix G of the paper.
 

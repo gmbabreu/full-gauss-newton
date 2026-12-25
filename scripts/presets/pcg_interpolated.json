@@ -7,6 +7,7 @@
     "cg_damping_mu": 0,
     "cg_maxiter": 256,
     "optimizer_type": "cg",
+    "lr_sched": "global_cosine",
     "cg_tol": 0.05,
     "cg_atol": 0,
     "cg_n_micro": 4,

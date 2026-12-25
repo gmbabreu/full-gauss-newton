@@ -431,8 +431,8 @@ class ConditionRoutingTest(unittest.TestCase):
 
     def test_spectrum_reporting_flags_are_resume_compatible(self):
         cg_resume.validate_flags(
-            {'optimizer_type': 'cg', 'condition_log': False},
-            {'optimizer_type': 'cg', 'condition_log': True, 'condition_every': 50,
+            {'optimizer_type': 'cg', 'armijo_linesearch': True, 'condition_log': False},
+            {'optimizer_type': 'cg', 'armijo_linesearch': True, 'condition_log': True, 'condition_every': 50,
              'spectrum_inverse_cg_maxiter': 100,
              'spectrum_inverse_cg_tol': .001,
              'spectrum_max_validation_attempts': 3,

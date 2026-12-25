@@ -49,18 +49,44 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(supported('muon', False))
         self.assertFalse(supported('unknown', True))
 
+    def test_cg_search_resume_requires_verified_unnormalized_backtracking(self):
+        current = dict(optimizer_type='cg', normalize_step=False, armijo_linesearch=True,
+                       armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=5)
+        old = dict(current, ls_range=10)
+        del old['normalize_step']
+        cg.validate_flags(old, current)
+        self.assertEqual(old['ls_range'], 10)
+        self.assertNotIn('normalize_step', old)
+        ambiguous = old.copy()
+        del ambiguous['armijo_linesearch']
+        for bad in (ambiguous, dict(old, armijo_linesearch=False), dict(old, normalize_step=True),
+                    dict(old, armijo_init_step=.5), dict(old, armijo_beta=.75), dict(old, patience=2)):
+            for left, right in ((bad, current), (current, bad)):
+                with self.assertRaises(ValueError):
+                    cg.validate_flags(left, right)
+
+    def test_trial_logging_is_reporting_only(self):
+        options = [{}, {'log_linesearch_trials': False}, {'log_linesearch_trials': True}]
+        for old in options:
+            for new in options:
+                saved = dict(old, optimizer_type='cg', armijo_linesearch=True, armijo_beta=.5)
+                current = dict(new, optimizer_type='cg', armijo_linesearch=True, armijo_beta=.5)
+                cg.validate_flags(saved, current)
+                with self.assertRaisesRegex(ValueError, 'armijo_beta'):
+                    cg.validate_flags(saved, dict(current, armijo_beta=.8))
+
     def test_spectrum_flags_are_reporting_only(self):
-        saved = {'optimizer_type': 'cg', 'condition_log': False}
+        saved = {'optimizer_type': 'cg', 'armijo_linesearch': True, 'condition_log': False}
         current = dict(saved, condition_log=True,
                        spectrum_endpoint_maxiter=48,
                        spectrum_check_every=8)
         cg.validate_flags(saved, current)
 
     def test_resume_with_retired_fixed_solve_flags(self):
-        saved = {'optimizer_type': 'cg', 'adaptive_inner_loop': False,
+        saved = {'optimizer_type': 'cg', 'armijo_linesearch': True, 'adaptive_inner_loop': False,
                  'gradient_accumulation_steps': 1, 'armijo_alpha': 1,
                  'load_llama_config': ''}
-        cg.validate_flags(saved, {'optimizer_type': 'cg'})
+        cg.validate_flags(saved, {'optimizer_type': 'cg', 'armijo_linesearch': True})
         with self.assertRaisesRegex(ValueError, 'Adaptive'):
             cg.validate_flags(dict(saved, adaptive_inner_loop=True), {'optimizer_type': 'cg'})
 
@@ -135,8 +161,8 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'old discarded-fetch'):
             cg.validate_consumption({})
         with self.assertRaisesRegex(ValueError, 'trajectory'):
-            cg.validate_flags({'cg_lambda_batch_denominator': 10240},
-                              {'cg_lambda_batch_denominator': 20480})
+            cg.validate_flags({'cg_lambda_batch_denominator': 10240, 'armijo_linesearch': True},
+                              {'cg_lambda_batch_denominator': 20480, 'armijo_linesearch': True})
 
     def test_permissions_are_not_missing_checkpoints(self):
         with patch.object(cg, 'reader', side_effect=PermissionError('denied')):

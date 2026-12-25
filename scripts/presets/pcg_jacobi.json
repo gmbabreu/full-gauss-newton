@@ -9,6 +9,7 @@
     "cg_maxiter": 10000,
     "optimizer.adamw_optimizer.b1": 0,
     "optimizer_type": "cg",
+    "lr_sched": "global_cosine",
     "cg_tol": 0.05,
     "cg_atol": 0,
     "cg_n_micro": 4,

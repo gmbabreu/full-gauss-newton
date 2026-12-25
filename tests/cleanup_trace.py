@@ -13,7 +13,6 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
-from functools import partial
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 import jax
@@ -22,7 +21,7 @@ import numpy as np
 import optax
 
 
-def trace(root):
+def trace(root, *, p3=False, trials=False):
     sys.path.insert(0, str(root))
     from EasyLM.jax_utils import CustomTrainState
     from EasyLM.training_progress import TrainingProgress, configure_wandb_run
@@ -55,6 +54,11 @@ def trace(root):
                     and ast.unparse(n.targets[0]) == name)
 
     main = function('main')
+    # Earlier revisions defined both helpers inside main.
+    optimizer_setup = [node for node in tree.body if isinstance(node, ast.ImportFrom)
+                       and node.module == 'EasyLM.gn_optimizers']
+    if not optimizer_setup:
+        optimizer_setup = [function('get_global_lr_sched'), function('build_optimizer')]
     branch = next(n for n in ast.walk(main) if isinstance(n, ast.If)
                   and ast.unparse(n.test) == "FLAGS.optimizer_type == 'cg'"
                   and any(isinstance(c, ast.Assign) and isinstance(c.targets[0], ast.Tuple)
@@ -65,9 +69,10 @@ def trace(root):
         ordinary = ordinary[0].orelse
     growth = next(n for n in ast.walk(main) if isinstance(n, ast.If)
                   and ast.unparse(n.test) == 'k > 0')
-    definitions = [n for n in ast.walk(tree) if isinstance(n, ast.Expr)
-                   and isinstance(n.value, ast.Call)
-                   and ast.unparse(n.value.func) == 'wandb.define_metric']
+    from cleanup_reporting import Reporting, cg_trace, definitions, payloads
+    setup = definitions(tree)
+    if p3:
+        reporting = Reporting(main, execute)
 
     def serial(value):
         if isinstance(value, dict):
@@ -91,9 +96,7 @@ def trace(root):
                     warmstart=st.warmstart_params, step=st.step,
                     grads=st.last_grads)
 
-    # Exercise the unchanged prox-linear kernel, the live layerwise state
-    # and weighted kernel, and the Muon selector against the same revision.
-    from EasyLM.layerwise_utils import LayerState, get_layer_params, merge_layer_params
+    # Compare the full-model prox-linear kernel and the Muon selector.
     legacy_ns = dict(jax=jax, jnp=jnp, optax=optax, lax=jax.lax,
         linearize=jax.linearize, linear_transpose=jax.linear_transpose,
         with_sharding_constraint=lambda x, _: x, PS=lambda *args: None,
@@ -102,7 +105,7 @@ def trace(root):
         flatten_dict=flatten_dict, unflatten_dict=unflatten_dict)
     for name in ('JaxRNG', 'cross_entropy_loss_and_accuracy_with_weight_decay', 'global_norm'):
         execute([function(name, utils)], legacy_ns)
-    execute([function('build_optimizer'), function('train_step_jvp')], legacy_ns)
+    execute([*optimizer_setup, function('train_step_jvp')], legacy_ns)
     matrix = jnp.linspace(-.3, .4, 12).reshape(3, 4)
     base = {'params': {'transformer': {'wte': {'embedding': matrix},
         'h': {'0': {'kernel': matrix}}}, 'lm_head': {'kernel': matrix}}}
@@ -119,55 +122,62 @@ def trace(root):
                  target_tokens=jnp.arange(10).reshape(5, 2) % 4,
                  loss_masks=jnp.ones((5, 2)))
     p = jax.tree.map(lambda x: x + .1, base)
-    layer_tree = ast.parse((root / 'EasyLM/models/llama/llama_train_gn_layerwise.py').read_text())
-    execute([function('train_step_gauss_newton', layer_tree)], legacy_ns)
-    legacy_ns.update(get_layer_params_partial=partial(get_layer_params, num_hidden_layers=2),
-                     merge_layer_params_partial=partial(merge_layer_params, num_hidden_layers=2))
     for wd in (0., .01):
         tx = optax.adamw(.01)
         st = CustomTrainState.create(apply_fn=None, params=p, tx=tx)
         key = jax.random.PRNGKey(17)
         prox = jax.jit(legacy_ns['train_step_jvp'])
-        layer_step = jax.jit(legacy_ns['train_step_gauss_newton'])
-        layer = LayerState.create(full_params=p, tx=tx,
-            apply_fn=None, layer=0, num_hidden_layers=2)
-        # LayerState uses the same full-tree parameter shape for updates.
-        layer_base = base
-        prox_metrics, layer_metrics = [], []
-        layer_key = key
+        prox_metrics = []
         for _ in range(3):
             st, key, metrics = prox(st, base, key, batch, wd)
-            layer, layer_key, lm = layer_step(layer, layer_base, layer_key, batch, wd)
             prox_metrics.append(metrics)
-            layer_metrics.append(lm)
         legacy[str(wd)] = serial(dict(prox=dict(params=st.params, slots=jax.tree.leaves(st.opt_state),
-            metrics=prox_metrics, rng=key), layer=dict(params=jax.tree.leaves(layer.layer_params),
-            slots=jax.tree.leaves(layer.opt_state), metrics=layer_metrics, rng=layer_key)))
+            metrics=prox_metrics, rng=key)))
 
     results = {}
-    for schedule, n_micro, damping, ls, ema, growth_enabled, solver, b1 in [
+    # Keep the original penalty comparison matrix as the default mode.
+    cases = [
         ('global_cosine', 1, 0., True, False, False, 'adamw', .9),
         ('global_cosine', 3, .03, True, True, True, 'adamw', .9),
         ('cosine_with_global_schedule', 3, 0., False, True, True, 'adamw', 0.),
         ('constant_with_inner_cosine', 1, .03, False, True, False, 'sgd', .9),
         ('constant', 3, 0., True, False, False, 'sgd', .9),
-    ]:
-        # A large search initial scale exercises nontrivial backtracking.
-        flags = NS(inner_loop_iter=3, inner_loop_wd=.01, n_micro=n_micro,
-                   gn_damping_mu=damping, log_freq=1, log_inner_steps=True,
+    ]
+    cases = [(*case, 3, True, .8, 0.) for case in cases]
+    if p3:
+        # Schedule, microbatches, damping, search, EMA, growth, solver, b1,
+        # K, inner logging, SGD momentum, fixed scale.
+        cases = [
+            ('global_cosine', 1, 0., True, False, False, 'adamw', .9, 60, False, 0., 0.),
+            ('global_cosine', 3, .0001, True, False, False, 'adamw', .9, 120, True, 0., 0.),
+            ('constant_with_inner_cosine', 3, 0., False, True, False, 'sgd', .9, 30, False, 0., .25),
+            ('global_cosine', 1, 0., True, True, False, 'adamw', 0., 60, True, 0., 0.),
+            ('cosine_with_global_schedule', 3, .03, True, True, True, 'adamw', .9, 11, True, 0., 0.),
+            ('constant', 1, 0., True, False, False, 'sgd', .9, 6, True, .9, 0.),
+            ('global_cosine', 1, 0., True, False, False, 'muon', .9, 5, True, 0., .25004),
+        ]
+    for schedule, n_micro, damping, ls, ema, growth_enabled, solver, b1, k, log_inner, mom, fixed in cases:
+        flags = NS(inner_loop_iter=k, inner_loop_wd=.01, n_micro=n_micro,
+                   gn_damping_mu=damping, log_freq=2 if p3 else 1, log_inner_steps=log_inner,
                    log_gn_quadratic=True, log_update_balance=False, gauss_newton=True,
-                   optimizer_type=solver, inner_sgd_momentum=.8,
+                   optimizer_type=solver, inner_sgd_momentum=mom, log_linesearch_trials=trials,
+                   lr_sched=schedule, inner_loop_lr=.0003 if p3 and solver != 'sgd' else .1,
+                   global_warmup=0., inner_loop_warmup=0., end_lr=0. if p3 else .005,
+                   inner_b1=b1, inner_b2=.95, inner_clip_gradient=0. if solver == 'sgd' else 1.,
+                   optimizer_wd=0. if solver == 'sgd' else .001,
                    single_batch_inner=True, weight_average=ema, weight_average_decay=.9,
-                   linesearch=ls, fixed_step_size=0., normalize_step=False,
-                   outer_weight_decay=0., armijo_linesearch=True,
-                   armijo_init_step=8., armijo_beta=.5, patience=2, ls_eval_batches=1,
-                   ls_reuse_lag=0, export_update_geometry=False,
+                   linesearch=ls, fixed_step_size=fixed, normalize_step=False,
+                   outer_weight_decay=0., armijo_linesearch=True, log_initial_eval=True,
+                   armijo_init_step=1. if p3 else 8., armijo_beta=.5, patience=1 if p3 else 2,
+                   ls_eval_batches=1, ls_reuse_lag=0, export_update_geometry=False,
                    train_dataset_batch_size=5, train_batch_growth_interval=int(growth_enabled),
-                   train_batch_growth_increment=2, train_batch_max=7)
-        for wd in (0., .01):
+                   train_batch_growth_increment=2, train_batch_max=7,
+                   stop_after_first_outer_step=False, eval_freq=2, eval_steps=2, target_loss=0.,
+                   save_model_freq=0, save_milestone_freq=0)
+        for wd in ((0.,) if p3 else (0., .01)):
             flags.inner_loop_wd = wd
             wandb = Mock()
-            configure_wandb_run(wandb)
+            configure_wandb_run(wandb.run)
             ns = dict(jax=jax, jnp=jnp, optax=optax, FLAGS=flags,
                       linearize=jax.linearize, linear_transpose=jax.linear_transpose,
                       with_sharding_constraint=lambda x, _: x, PS=lambda *x: None,
@@ -179,21 +189,21 @@ def trace(root):
             for name in ('JaxRNG', 'cross_entropy_loss_and_accuracy',
                          'cross_entropy_loss_and_accuracy_with_weight_decay', 'global_norm'):
                 execute([function(name, utils)], ns)
-            for name in ('get_global_lr_sched', 'build_optimizer', 'microbatch_groups',
+            for name in ('microbatch_groups',
                          'weighted_microbatch_sum', 'iterative_gn_microbatch',
                          'train_step_gauss_newton', 'gn_quadratic_summary',
                          'measure_gn_quadratic', 'gn_quadratic_metrics',
                          'accepted_gn_comparison', 'microbatched_loss_fn',
                          'run_linesearch', 'pull_ls_batches_and_baseline'):
                 execute([function(name)], ns)
-            execute(definitions, ns)
-            lr = ns['get_global_lr_sched'](schedule, .1, 4, 3, 0., 0., .005)
-            ns['lr_sched'] = lr
-            tx = ns['build_optimizer'](lr, b1, .95, 0. if solver == 'sgd' else 1.,
-                                       0. if solver == 'sgd' else .001, solver)
+            execute(setup, ns)
+            ns['schedule_steps'] = 6 if p3 else 4
+            execute([*optimizer_setup, assignment('lr_sched'), assignment('tayl_solver')], ns)
+            lr, tx = ns['lr_sched'], ns['tayl_solver']
 
             def logits(p, batch):
-                return jnp.sin(batch @ p['w'])
+                w = p['params']['transformer']['h']['0']['kernel'] if solver == 'muon' else p['w']
+                return jnp.sin(batch @ w)
 
             ns['model'] = NS(apply=lambda p, inputs, **kw: NS(logits=logits(p, inputs)))
             ce = ns['cross_entropy_loss_and_accuracy']
@@ -201,6 +211,12 @@ def trace(root):
                 lambda p, batch, rng: ce(logits(p, batch['input_tokens']),
                                          batch['target_tokens'], batch['loss_masks']))
             p = {'w': jnp.linspace(-.3, .4, 12).reshape(3, 4)}
+            if solver == 'muon':
+                p = base
+                ns.update(flatten_dict=flatten_dict, unflatten_dict=unflatten_dict,
+                          train_state=NS(params=p))
+                execute([assignment('muon_matrix_mask'), function('muon_matrix_norm'),
+                         function('outer_update_metrics')], ns)
             st = TracedState.create(apply_fn=None, params=p, tx=tx)
             ns.update(train_state=st, inner_state=st, ema=p,
                       sharded_rng=jax.random.PRNGKey(42),
@@ -233,17 +249,49 @@ def trace(root):
                 return batch, {}
 
             ns['pull_training_batch'] = pull
-            for step in range(3):
+            if p3:
+                execute([function('eval_step'), function('average_metrics', utils)], ns)
+                heldout = [(dict(input_tokens=jnp.array(np.random.default_rng(seed).normal(
+                                    size=(4, 2, 3)), dtype=jnp.float32),
+                                 target_tokens=jnp.array([[1, 2], [0, 1], [1, 1], [0, 3]]),
+                                 loss_masks=jnp.ones((4, 2))), {}) for seed in (1901, 1902)]
+                ns.update(sharded_eval_step=jax.jit(ns['eval_step']), eval_dataset=heldout,
+                          schedule_steps=6)
+                reporting.setup(ns, progress)
+                initial = reporting.start(ns)
+            for step in range(4 if p3 else 3):
                 inner_updates.clear()
                 ns.update(step=step, k=flags.train_batch_growth_interval,
                           solve_batch_size=flags.train_dataset_batch_size,
                           losses=[], pending_record={})
-                ns['defer_wandb'] = lambda values, **kw: ns['pending_record'].update(values)
+                if p3:
+                    ns['timing'].start()
+                    flags.stop_after_first_outer_step = solver == 'muon' and step == 3
+                    ns['do_accepted_gn'] = step % flags.log_freq == 0
+                else:
+                    ns['defer_wandb'] = lambda values, **kw: ns['pending_record'].update(values)
                 execute([growth], ns)
                 ns['single_batch_'], ns['single_dataset_metrics_'] = pull('solve')
                 with redirect_stdout(io.StringIO()):
                     execute(ordinary, ns, loop=True)
                 progress.complete_update()
+                if p3:
+                    ns['actual_solve_batch_size'] = ns['solve_batch_size']
+                    inner = payloads(wandb)
+                    assert len(inner) == (k if log_inner else 0)
+                    rows = reporting.step(ns)
+                    assert len(rows) == int(step % 2 == 0 or growth_enabled or flags.stop_after_first_outer_step)
+                    if step % 2 == 0:
+                        assert 'eval_loss' in rows[0]['values']
+                        assert 'gn_quad/accepted_actual_improvement_solve' in rows[0]['values']
+                        if ls:
+                            assert 'gn_quad/accepted_actual_improvement_linesearch' in rows[0]['values']
+                    updates.append(serial(dict(
+                        outer=state(ns['train_state']), inner=state(ns['inner_state']),
+                        ema=ns['ema'], rng=ns['sharded_rng'], scale=ns['effective_step_size'],
+                        losses=ns['losses'], inner_updates=list(inner_updates),
+                        rows=rows, inner_rows=inner)))
+                    continue
                 evaluation = ns['parallel_loss_fn'](
                     ns['ema'] if ema else ns['train_state'].params,
                     ns['single_batch_'], ns['sharded_rng'])[0]
@@ -256,6 +304,15 @@ def trace(root):
                     losses=ns['losses'], row=outer_row, inner_updates=list(inner_updates),
                     inner_rows=[call.args[0] for call in wandb.log.call_args_list])))
                 wandb.log.reset_mock()
+            if p3:
+                key = str((k, schedule, n_micro, damping, ls, ema, growth_enabled, solver, b1, mom, fixed))
+                results[key] = serial(dict(
+                    initial=initial, terminal=reporting.finish(ns), terminal_rng=ns['sharded_rng'],
+                    updates=updates, stream=stream,
+                    axes=[(c.args, c.kwargs) for c in wandb.run.define_metric.call_args_list],
+                    definitions=[(c.args, c.kwargs) for c in wandb.define_metric.call_args_list],
+                    lr=[lr(i) for i in (0, k-1, k, k+1, 6*k-1, 6*k, 6*k+1)]))
+                continue
             assert not ls or any(u['scale'] != 1. for u in updates)
             key = str((schedule, n_micro, damping, ls, ema, growth_enabled, solver, b1, wd))
             results[key] = serial(dict(updates=updates, stream=stream,
@@ -263,8 +320,23 @@ def trace(root):
                 lr=[lr(i) for i in range(15)]))
     presets = {name: run_experiment.resolve(name, [])['flags']
                for name in run_experiment.choices()}
+    if p3:
+        overrides = {f'{name}-{value}': run_experiment.resolve(
+            name, [f'--weight_average={value}'])['flags']
+            for name in run_experiment.choices() for value in (True, False)}
+        with redirect_stdout(io.StringIO()):
+            cg = cg_trace(root, reporting, branch, execute, function)
+        return dict(traces=results, presets=presets, overrides=overrides,
+                    legacy=legacy, cg=serial(cg))
     return dict(traces=results, presets=presets, legacy=legacy)
 
 
 if __name__ == '__main__':
-    print(json.dumps(trace(Path(sys.argv[1]).resolve()), sort_keys=True, allow_nan=False))
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('--p3', action='store_true', help='Trace actual reporting, evaluation and CG')
+    parser.add_argument('--trials', action='store_true', help='Enable verbose trial reporting')
+    args = parser.parse_args()
+    print(json.dumps(trace(args.root.resolve(), p3=args.p3, trials=args.trials),
+                     sort_keys=True, allow_nan=False))

@@ -26,7 +26,6 @@ from transformers import AutoTokenizer
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.scipy.sparse.linalg import cg
 
-import optax
 
 from EasyLM.data import DatasetFactory, HuggingfaceDataset
 from EasyLM.training_progress import ProcessTiming, configure_wandb_run, resolve_progress
@@ -36,6 +35,7 @@ from EasyLM import update_geometry
 from EasyLM.condition_diagnostics import ConditionDiagnostics
 from EasyLM.training_resume import resume_companion_paths, validate_branch_parent
 from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.gn_optimizers import build_optimizer, get_global_lr_sched
 from EasyLM.optimizers import OptimizerFactory
 from EasyLM.jax_utils import (
     JaxRNG, JaxDistributedConfig, next_rng, match_partition_rules,
@@ -73,6 +73,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     log_time_offset_s=0.0,
     log_initial_eval=False,
     log_inner_steps=False,
+    log_linesearch_trials=False,
     save_model_freq=0,
     save_milestone_freq=0,
     eval_freq=0,
@@ -125,14 +126,14 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     weight_average_decay=0.99,
     load_ema_checkpoint='',
     linesearch=False,
-    ls_range=5,
-    normalize_step=False,
+    ls_range=5,  # Inert on backtracking runs. Retain for old CLI and geometry metadata.
+    normalize_step=False,  # Compatibility only. True is rejected before initialization.
     single_batch_inner=False,
     fixed_step_size=0.0,
     ls_reuse_lag=0,  # 0: fresh data; positive: reuse past solve batches.
     ls_eval_batches=0,  # 0 means: default to inner_loop_iter
     outer_momentum_beta=0.0,
-    armijo_linesearch=False,
+    armijo_linesearch=False,  # Require explicit opt-in where omission used to select grid search.
     armijo_beta=0.5,
     armijo_init_step=1.0,
 
@@ -281,7 +282,9 @@ def measure_gn_quadratic(logits_fn, logits_loss, params0, final_params):
     pullback = linear_transpose(jvp_fn, params0)
     gradient = pullback(logit_gradient)[0]
     g_direction = pullback(h_jd)[0]
-    return gn_quadratic_summary(direction, gradient, g_direction)
+    summary = gn_quadratic_summary(direction, gradient, g_direction)
+    summary['gn_quad/inner_loss'] = logits_loss(logits0) - summary['gn_quad/loss_improvement']
+    return summary
 
 
 def accepted_gn_comparison(metrics, base_params, updated_params, solve_batch,
@@ -523,7 +526,17 @@ def reused_ls_batch(history, current):
     return selected, age
 
 
+def validate_search_flags(flags):
+    if flags.normalize_step:
+        raise ValueError('normalize_step=True was retired. Use the legacy revision for normalized runs.')
+    # CG always evaluates candidates, even when a fixed step overrides the result.
+    if (flags.linesearch or flags.optimizer_type == 'cg') and not flags.armijo_linesearch:
+        raise ValueError('Grid search was retired. Set --armijo_linesearch=True for backtracking '
+                         'or use the legacy revision to reproduce a grid run.')
+
+
 def main(argv):
+    validate_search_flags(FLAGS)
     validate_ls_reuse(FLAGS)
     if FLAGS.n_micro < 0 or FLAGS.cg_n_micro <= 0:
         raise ValueError('n_micro must be nonnegative; cg_n_micro must be positive')
@@ -540,10 +553,8 @@ def main(argv):
                 or not FLAGS.single_batch_inner):
             raise ValueError('Update geometry requires non-adaptive CG or GN '
                              'with single_batch_inner=True')
-        if (FLAGS.normalize_step or FLAGS.outer_momentum_beta != 0.0
-                or FLAGS.outer_weight_decay != 0.0):
-            raise ValueError('Update geometry requires normalize_step=False, '
-                             'outer_momentum_beta=0, and outer_weight_decay=0')
+        if FLAGS.outer_momentum_beta != 0.0 or FLAGS.outer_weight_decay != 0.0:
+            raise ValueError('Update geometry requires outer_momentum_beta=0 and outer_weight_decay=0')
         if (FLAGS.cg_resume_state or not FLAGS.load_checkpoint.startswith(
                 ('trainstate_params::', 'params::', 'flax_params::'))):
             raise ValueError('Update geometry requires params-only checkpoint '
@@ -562,11 +573,10 @@ def main(argv):
             raise ValueError('GN quadratic logging requires positive inner_loop_iter and log_freq')
 
     log_accepted_gn = FLAGS.log_gn_quadratic and (
-        not FLAGS.normalize_step and FLAGS.outer_momentum_beta == 0.0
-        and FLAGS.outer_weight_decay == 0.0)
+        FLAGS.outer_momentum_beta == 0.0 and FLAGS.outer_weight_decay == 0.0)
     if FLAGS.log_gn_quadratic and not log_accepted_gn:
         warnings.warn('Skipping accepted GN comparison metrics: requires '
-                      'normalize_step=False, outer_momentum_beta=0, and '
+                      'outer_momentum_beta=0 and '
                       'outer_weight_decay=0; existing GN diagnostics remain enabled.')
 
     if FLAGS.condition_log:
@@ -766,208 +776,17 @@ def main(argv):
         param_dtype=get_float_dtype_by_name(FLAGS.param_dtype),
     )
 
-    def get_global_lr_sched(method, lr, taylor_steps, inner_loop_iter, warmup, inner_warmup, end_lr):
-        if method == 'global_cosine':
-            decay_steps = taylor_steps*inner_loop_iter
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-            
-            schedule = optax.warmup_cosine_decay_schedule(
-                init_value=lr*0.1,
-                peak_value=lr,
-                warmup_steps=warmup,
-                decay_steps=decay_steps,
-                end_value=end_lr,
-            )
-        elif method == 'cosine_with_global_schedule':
-            decay_steps = taylor_steps
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-
-            if inner_warmup <= 1.0:
-                inner_warmup = int(inner_warmup*inner_loop_iter)
-            if isinstance(inner_warmup, tuple):
-                inner_warmup = int(inner_warmup[0])
-            
-            global_sched = optax.warmup_cosine_decay_schedule(
-                init_value=lr*0.1,
-                peak_value=lr,
-                warmup_steps=warmup,
-                decay_steps=decay_steps,
-                end_value=end_lr,
-            )
-            schedules = []
-            boundaries = []
-            for step in range(taylor_steps):
-                peak_lr = global_sched(step)
-                inner_sched = optax.warmup_cosine_decay_schedule(
-                    init_value=peak_lr*0.1,
-                    peak_value=peak_lr,
-                    warmup_steps=inner_warmup,
-                    decay_steps=inner_loop_iter,
-                    end_value=end_lr,
-                )
-                schedules.append(inner_sched)
-                boundaries.append(step*inner_loop_iter)
-
-            schedule = optax.join_schedules(schedules, boundaries)
-
-        elif method == 'constant_with_inner_cosine':
-            decay_steps = taylor_steps
-            decay_steps = int(decay_steps)
-            if warmup <= 1.0:
-                warmup = int(warmup*decay_steps)
-            if isinstance(warmup, tuple):
-                warmup = int(warmup[0])
-
-            if inner_warmup <= 1.0:
-                inner_warmup = int(inner_warmup*inner_loop_iter)
-            if isinstance(inner_warmup, tuple):
-                inner_warmup = int(inner_warmup[0])
-
-            if warmup == 0:
-                init_value = lr
-            else:
-                init_value = lr*0.1
-            
-            global_sched = optax.warmup_constant_schedule(
-                init_value=init_value,
-                peak_value=lr,
-                warmup_steps=warmup,
-            )
-            schedules = []
-            boundaries = []
-            for step in range(taylor_steps):
-                peak_lr = global_sched(step)
-                inner_sched = optax.warmup_cosine_decay_schedule(
-                    init_value=peak_lr*0.1,
-                    peak_value=peak_lr,
-                    warmup_steps=inner_warmup,
-                    decay_steps=inner_loop_iter,
-                    end_value=end_lr,
-                )
-                schedules.append(inner_sched)
-                boundaries.append((step+1)*inner_loop_iter)
-
-            schedule = optax.join_schedules(schedules, boundaries[:-1])
-
-        elif method == 'constant':
-            schedule = optax.constant_schedule(lr)
-        else:
-            raise ValueError(f"Unknown global schedule method: {method}")
-
-        return schedule
-
-    def build_optimizer(lr_sched, b1, b2, grad_clip=None, wd=0.0, optimizer_type='adamw'):
-        if optimizer_type == 'adamw':
-            if grad_clip:
-                optimizer = optax.chain(
-                    optax.clip_by_global_norm(grad_clip),
-                    optax.adamw(
-                        learning_rate=lr_sched,
-                        b1=b1,
-                        b2=b2,
-                        mu_dtype=jnp.float32,
-                        weight_decay=wd
-                    )
-                )
-            else:
-                optimizer = optax.adamw(
-                    learning_rate=lr_sched,
-                    b1=b1,
-                    b2=b2,
-                    mu_dtype=jnp.float32,
-                    weight_decay=wd
-                )
-        elif optimizer_type == 'muon':
-            adamw_chain = optax.chain(
-                optax.clip_by_global_norm(grad_clip),
-                optax.adamw(
-                    learning_rate=lr_sched,
-                    weight_decay=wd,
-                    b1=b1,
-                    b2=b2,
-                    mu_dtype=jnp.float32,
-                ),
-            )
-
-            muon_chain = optax.chain(
-                optax.clip_by_global_norm(grad_clip),
-                optax.contrib.muon(
-                    learning_rate=lr_sched,
-                    adam_weight_decay=wd,
-                    adam_b1=b1,
-                    adam_b2=b2,
-                    mu_dtype=jnp.float32,
-                ),
-            )
-
-            transform_dict = {
-                'adamw': adamw_chain,
-                'muon':   muon_chain,
-            }
-
-            def create_param_selector(params):
-                """
-                Return a pytree (same structure as params) whose leaves are strings
-                ('adamw' or 'muon').
-                """
-                # 1) Flatten the nested param dict so we get name tuples -> arrays
-                flat_params = flatten_dict(params, sep='.')
-
-                # Define first and last layer parameter names
-                first_layer_keys = ['params.transformer.wte.embedding']
-                last_layer_keys = ['params.lm_head.kernel']
-
-                # 2) Build the selector tree
-                flat_selector = {}
-                for name_tuple, param in flat_params.items():
-                    # print(name_tuple)
-                    if name_tuple in first_layer_keys or name_tuple in last_layer_keys:
-                        # print(f"Assigning param '{name_tuple}' (shape={param.shape}) to ADAMW.")
-                        flat_selector[name_tuple] = 'adamw'
-                    else:
-                        # print(f"Assigning param '{name_tuple}' (shape={param.shape}) to MUON.")
-                        flat_selector[name_tuple] = 'muon'
-
-                # 3) Unflatten back to the original param-tree structure
-                selector_tree = unflatten_dict(flat_selector, sep='.')
-                return selector_tree
-
-        
-            optimizer = optax.multi_transform(transform_dict, create_param_selector)
-        elif optimizer_type == 'sgd':
-            if grad_clip:
-                raise ValueError(
-                    "Plain SGD requires inner_clip_gradient=0"
-                )
-            if wd != 0.0:
-                raise ValueError(
-                    "Plain SGD requires optimizer_wd=0"
-                )
-            optimizer = optax.sgd(
-                learning_rate=lr_sched,
-                momentum=FLAGS.inner_sgd_momentum,
-                nesterov=False,
-            )
-        elif optimizer_type == 'cg':
-            # CG doesn't use an optax optimizer at all -- inert placeholder
-            # so tayl_solver.init(...) still produces a validly-shaped opt_state.
-            optimizer = optax.set_to_zero()
-        return optimizer
-
     _, optimizer_info = OptimizerFactory.get_optimizer(FLAGS.optimizer)
     # Use the exact same learning-rate schedule as the regular AdamW path.
     adamw_lr_schedule = optimizer_info['learning_rate_schedule']
-    lr_sched = get_global_lr_sched(FLAGS.lr_sched, FLAGS.inner_loop_lr, schedule_steps, FLAGS.inner_loop_iter, FLAGS.global_warmup, FLAGS.inner_loop_warmup, FLAGS.end_lr)
-    tayl_solver = build_optimizer(lr_sched, FLAGS.inner_b1, FLAGS.inner_b2, FLAGS.inner_clip_gradient, FLAGS.optimizer_wd, FLAGS.optimizer_type)
+    lr_sched = get_global_lr_sched(
+        FLAGS.lr_sched, FLAGS.inner_loop_lr, schedule_steps, FLAGS.inner_loop_iter,
+        FLAGS.global_warmup, FLAGS.inner_loop_warmup, FLAGS.end_lr,
+    )
+    tayl_solver = build_optimizer(
+        lr_sched, FLAGS.inner_b1, FLAGS.inner_b2, FLAGS.inner_clip_gradient,
+        FLAGS.optimizer_wd, FLAGS.optimizer_type, inner_sgd_momentum=FLAGS.inner_sgd_momentum,
+    )
 
     # optimizer, optimizer_info = OptimizerFactory.get_optimizer(FLAGS.optimizer)
 
@@ -1136,7 +955,7 @@ def main(argv):
             model_rngs = rng_generator(LLaMAConfigurator.rng_keys())
             _, groups = microbatch_groups(
                 batch['input_tokens'].shape[0], FLAGS.n_micro, data_shards)
-            _, residual, base = iterative_gn_microbatch(
+            value, residual, base = iterative_gn_microbatch(
                 batch, groups, params0, final_params,
                 lambda p, mb: model.apply(
                     p, mb['input_tokens'], deterministic=False,
@@ -1146,7 +965,9 @@ def main(argv):
                 jnp.bool_(True))
             direction = jax.tree.map(lambda p, p0: p - p0, final_params, params0)
             gd = jax.tree.map(lambda r, g: r - g, residual, base)
-            return gn_quadratic_summary(direction, base, gd)
+            summary = gn_quadratic_summary(direction, base, gd)
+            summary['gn_quad/inner_loss'] = value
+            return summary
         return measure_gn_quadratic(logits_fn, logits_loss, params0, final_params)
 
     def loss_fn(params, batch, rng):
@@ -1213,12 +1034,13 @@ def main(argv):
                     mb['loss_masks'], weight_decay=wd)[0]
 
             logits0_mb, jvp_fn_mb = linearize(f_mb, params0)
-            g0_mb = jax.grad(scalar_loss_mb)(logits0_mb)
-            return linear_transpose(jvp_fn_mb, params0)(g0_mb)[0]
+            # Reuse the solve-batch forward pass for Q(0).
+            loss0_mb, g0_mb = jax.value_and_grad(scalar_loss_mb)(logits0_mb)
+            return loss0_mb, linear_transpose(jvp_fn_mb, params0)(g0_mb)[0]
 
-        b_param = weighted_microbatch_sum(
+        loss0, b_param = weighted_microbatch_sum(
             batch_, groups, gradient_contribution,
-            jax.tree.map(jnp.zeros_like, params0))
+            (jnp.float32(0), jax.tree.map(jnp.zeros_like, params0)))
 
         # ── Adam EMA updates ──────────────────────────────────────────
         #
@@ -1443,13 +1265,15 @@ def main(argv):
             def measure_candidate():
                 # Measure the rounded, decayed candidate against pure data loss.
                 d = jax.tree.map(lambda p, p0: p - p0, new_params, params0)
-                return gn_quadratic_summary(d, b_param, apply_G(d))
+                summary = gn_quadratic_summary(d, b_param, apply_G(d))
+                summary['gn_quad/inner_loss'] = loss0 - summary['gn_quad/loss_improvement']
+                return summary
 
             diagnostic_metrics = jax.lax.cond(
                 outer_step % FLAGS.log_freq == 0,
                 measure_candidate,
                 lambda: {f'gn_quad/{name}': jnp.float32(jnp.nan) for name in (
-                    'g_dot_d', 'd_G_d', 'loss_improvement',
+                    'g_dot_d', 'd_G_d', 'loss_improvement', 'inner_loss',
                     'optimal_scaled_loss_improvement', 'final_relative_residual')},
             )
             metrics.update(diagnostic_metrics)
@@ -1893,7 +1717,8 @@ def main(argv):
         wandb.define_metric('inner_loss', step_metric='inner_step')
         wandb.define_metric('inner_gradient_norm', step_metric='inner_step')
         wandb.define_metric('inner_param_norm', step_metric='inner_step')
-        wandb.define_metric('inner_gpu_memory', step_metric='inner_step')
+        if not FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+            wandb.define_metric('inner_gpu_memory', step_metric='inner_step')
         wandb.define_metric('inner_learning_rate', step_metric='inner_step')
         wandb.config.update({'training_progress': progress.state_dict()}, allow_val_change=True)
         wandb.config.update({
@@ -2131,50 +1956,34 @@ def main(argv):
             # ------------------------------------------------------------------
             def run_linesearch(base_params, dir, ls_batches, ls_rngs, init_step=None):
                 losses = []
-                if FLAGS.armijo_linesearch:
-                    step_size = init_step if init_step is not None else FLAGS.armijo_init_step
-                    best_loss = float("inf")
-                    best_step_size = step_size
-                    patience = FLAGS.patience
-                    bad = 0
-                    while step_size > 1e-6:
-                        updated_params = jax.tree_util.tree_map(
-                            lambda x, y: x + step_size * y, base_params, dir
-                        )
-                        updated_params = apply_outer_decay(base_params, updated_params)
-                        accumulated_loss = 0.0
-                        for batch, subrng in zip(ls_batches, ls_rngs):
-                            loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                            accumulated_loss += loss
-                        average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
-                        print(f"step={step_size:.6f}  loss={average_loss:.6f}")
-                        losses.append((step_size, average_loss))
-                        if average_loss < best_loss:
-                            best_loss = average_loss
-                            best_step_size = step_size
-                            bad = 0
-                        else:
-                            bad += 1
-                        if bad >= patience:
-                            break
-                        step_size *= FLAGS.armijo_beta
-                    step_size = best_step_size
-                    print(f"Chosen step size: {step_size:.6f}\n")
-                else:
-                    ls_candidates = [1 / jnp.sqrt(2) ** i for i in range(FLAGS.ls_range)]
-                    for step_size in ls_candidates:
-                        updated_params = jax.tree_util.tree_map(
-                            lambda x, y: x + step_size * y, base_params, dir
-                        )
-                        updated_params = apply_outer_decay(base_params, updated_params)
-                        accumulated_loss = 0.0
-                        for batch, subrng in zip(ls_batches, ls_rngs):
-                            loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                            accumulated_loss += loss
-                        average_loss = accumulated_loss / len(ls_batches)
-                        losses.append((step_size, average_loss))
-                    step_size, _ = min(losses, key=lambda x: x[1])
-                    step_size = jax.device_get(step_size)
+                step_size = init_step if init_step is not None else FLAGS.armijo_init_step
+                best_loss = float("inf")
+                best_step_size = step_size
+                patience = FLAGS.patience
+                bad = 0
+                while step_size > 1e-6:
+                    updated_params = jax.tree_util.tree_map(
+                        lambda x, y: x + step_size * y, base_params, dir
+                    )
+                    updated_params = apply_outer_decay(base_params, updated_params)
+                    accumulated_loss = 0.0
+                    for batch, subrng in zip(ls_batches, ls_rngs):
+                        loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
+                        accumulated_loss += loss
+                    average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
+                    print(f"step={step_size:.6f}  loss={average_loss:.6f}")
+                    losses.append((step_size, average_loss))
+                    if average_loss < best_loss:
+                        best_loss = average_loss
+                        best_step_size = step_size
+                        bad = 0
+                    else:
+                        bad += 1
+                    if bad >= patience:
+                        break
+                    step_size *= FLAGS.armijo_beta
+                step_size = best_step_size
+                print(f"Chosen step size: {step_size:.6f}\n")
                 return step_size, losses
 
             def pull_ls_batches_and_baseline(sharded_rng, base_params, dataset):
@@ -2276,10 +2085,6 @@ def main(argv):
                         jax.device_get(update_balance_metrics(dir)),
                         step=step,
                     )
-                if FLAGS.normalize_step:
-                    dir_norm_val = global_norm(dir)
-                    dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
-
                 if FLAGS.outer_momentum_beta > 0.0:
                     raw_dir_norm = global_norm(dir)
                     prev_update_norm = global_norm(outer_prev_update)
@@ -2381,7 +2186,8 @@ def main(argv):
                         log_metrics['inner_loss'] = float(metrics['linear_model_loss'])
                         log_metrics['inner_gradient_norm'] = metrics['gradient_norm']
                         log_metrics['inner_param_norm'] = metrics['param_norm']
-                        log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
+                        if not FLAGS.gauss_newton:
+                            log_metrics['inner_gpu_memory'] = metrics['gpu_memory']
                         log_metrics['inner_learning_rate'] = metrics['learning_rate']
                         wandb.log(jax.device_get(log_metrics), commit=True)
                     if FLAGS.weight_average and not FLAGS.linesearch:
@@ -2415,10 +2221,6 @@ def main(argv):
                             jax.device_get(update_balance_metrics(dir)),
                             step=step,
                         )
-                    if FLAGS.normalize_step:
-                        dir_norm_val = global_norm(dir)
-                        dir = jax.tree_util.tree_map(lambda x: x / (dir_norm_val + 1e-8), dir)
-
                     step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
 
                     effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
@@ -2431,13 +2233,14 @@ def main(argv):
                         "dir_norm": dir_norm,
                         "loss": baseline_loss,
                         }, step=step)
-                    for (_step_size, _loss) in losses:
-                        tag = f"{_step_size:.4f}"
-                        loss_improvement = baseline_loss - float(jax.device_get(_loss))
-                        defer_wandb({
-                            f"ls_loss_improvement_{tag}": loss_improvement,
-                            "global_step": step,
-                        }, step=step)
+                    if not FLAGS.gauss_newton or FLAGS.log_linesearch_trials:
+                        for (_step_size, _loss) in losses:
+                            tag = f"{_step_size:.4f}"
+                            loss_improvement = baseline_loss - float(jax.device_get(_loss))
+                            defer_wandb({
+                                f"ls_loss_improvement_{tag}": loss_improvement,
+                                "global_step": step,
+                            }, step=step)
 
                     updated_params = jax.tree_util.tree_map(lambda x, y: x + effective_step_size*y, train_state.params, dir)
                     updated_params = apply_outer_decay(train_state.params, updated_params)
@@ -2615,6 +2418,14 @@ def main(argv):
                 log_metrics.update(pending_record)
                 log_metrics.update(timing.metrics())
                 log_metrics = progress.record(step, **log_metrics)
+                # Filter the finished row only. Deferred CG fields also appear
+                # between regular reports. The solver still needs its raw metrics.
+                if FLAGS.gauss_newton or FLAGS.optimizer_type == 'cg':
+                    for name in ('accuracy', 'perplexity', 'gpu_memory', 'linear_model_loss'):
+                        log_metrics.pop(name, None)
+                if FLAGS.optimizer_type == 'cg':
+                    for name in ('learning_rate', 'cg_gn_jacobi_gvp_count', 'momentum_dir_norm'):
+                        log_metrics.pop(name, None)
                 # Evaluation has consumed RNG; commit CG state before publishing the row.
                 if FLAGS.optimizer_type == 'cg' and (
                         (FLAGS.save_model_freq > 0 and (step + 1) % FLAGS.save_model_freq == 0)

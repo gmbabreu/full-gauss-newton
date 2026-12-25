@@ -281,13 +281,13 @@ def test_actual_trainer_capture_one_raw_product_and_original_base(tmp_path):
 
 @pytest.mark.parametrize('override', [
     {'single_batch_inner': False},
-    {'normalize_step': True}, {'outer_momentum_beta': .1}, {'outer_weight_decay': .1},
+    {'outer_momentum_beta': .1}, {'outer_weight_decay': .1},
     {'gauss_newton': False}, {'optimizer_type': 'soap'}, {'inner_loop_iter': 0},
     {'load_checkpoint': 'trainstate::checkpoint'}, {'cg_resume_state': 'resume'},
 ])
 def test_export_restrictions(override):
     flags = NS(export_update_geometry=True, single_batch_inner=True,
-               normalize_step=False, outer_momentum_beta=0.,
+               outer_momentum_beta=0.,
                outer_weight_decay=0., gauss_newton=True, optimizer_type='adamw',
                inner_loop_iter=3, cg_maxiter=5, log_freq=50,
                load_checkpoint='trainstate_params::checkpoint', cg_resume_state='')
@@ -400,7 +400,7 @@ def test_stop_flag_forces_log_before_break_off_cadence():
     log_block = next(node for node in ast.walk(TREE) if isinstance(node, ast.If)
                      and ast.unparse(node.test) == 'should_log')
     logs = []
-    ns = dict(FLAGS=NS(log_freq=50, train_batch_growth_interval=0, optimizer_type='adamw',
+    ns = dict(FLAGS=NS(log_freq=50, train_batch_growth_interval=0, optimizer_type='adamw', gauss_newton=True,
                        stop_after_first_outer_step=True, eval_freq=0, eval_steps=0),
               step=7, do_condition=False, metrics={'completed': 1},
               get_tpu_metrics=lambda: {}, global_norm=lambda _: 2.,

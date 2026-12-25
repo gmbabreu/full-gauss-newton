@@ -101,6 +101,74 @@ class RoutingTests(unittest.TestCase):
 
 
 class PresetTests(unittest.TestCase):
+    def test_paper_recipes(self):
+        # Expand the same Bash arrays used by the controller without starting a run.
+        script = '''
+            source experiments/paper.sh
+            for name in ${!paper_@}; do
+                args="$name[@]"
+                printf '%q ' "$name" "${!args}"
+                echo
+            done
+        '''
+        output = subprocess.check_output(['bash', '-eu', '-c', script], cwd=experiment.ROOT,
+                                         env={'PATH': os.environ['PATH']}, text=True)
+        recipes = {}
+        for line in output.splitlines():
+            name, preset, *args = shlex.split(line)
+            flags = experiment.resolve(preset, args)['flags']
+            recipes[name] = flags
+            with self.subTest(recipe=name):
+                self.assertEqual(flags[experiment.BATCH], flags['train_dataset_batch_size'])
+                small = flags['llama.base_model'] == '45M'
+                self.assertIn('gn45_stage1/' if small else 'warmup_150m/', flags['load_checkpoint'])
+                self.assertEqual(max(0, int(flags['log_token_offset'])), 50331648 if small else 0)
+                if preset != 'adam':
+                    self.assertTrue(flags['single_batch_inner'] and flags['armijo_linesearch'])
+                    self.assertIn(flags['lr_sched'], ('global_cosine', 'constant_with_inner_cosine'))
+
+        for name, batch, steps, horizon in [('a5', 128, 11456, 11456), ('g23', 256, 3240, 5728),
+                                             ('adam150', 128, 21743, 21743), ('gn150', 2048, 1358, 1358)]:
+            f = recipes['paper_' + name]
+            decay = f.get('schedule_steps', f['optimizer.adamw_optimizer.lr_decay_steps'])
+            self.assertEqual((int(f[experiment.BATCH]), int(f['total_steps']), int(decay)),
+                             (batch, steps, horizon))
+        for runs, batch, horizon in [('41 42 16 43 44', 512, 2864), ('46 47 15 48 49', 2048, 716)]:
+            for run, k in zip(runs.split(), (10, 30, 60, 120, 240)):
+                f = recipes['paper_g' + run]
+                self.assertEqual((int(f[experiment.BATCH]), int(f['schedule_steps']), int(f['inner_loop_iter'])),
+                                 (batch, horizon, k))
+                self.assertEqual(float(f['optimizer_wd']), 0.001 if batch == 512 else 0)
+        self.assertEqual(recipes['paper_g18'], dict(recipes['paper_g16'], optimizer_wd='0'))
+        self.assertTrue(experiment.boolean_flag(recipes['paper_g16'], 'log_gn_quadratic'))
+        for solver, key in [('adamgn', 'gn_damping_mu'), ('pcg', 'cg_damping_mu')]:
+            for exponent in (2, 4, 6):
+                f = recipes[f'paper_{solver}_1em{exponent}']
+                self.assertEqual(float(f[key]), 10 ** -exponent)
+                self.assertEqual((int(f['total_steps']), int(f['schedule_steps'])), (144, 1358))
+        for name in ('paper_replay_adam', 'paper_replay_gn'):
+            f = recipes[name]
+            prefix = int(f['train_dataset.huggingface_dataset.repeat_first_n_tokens'])
+            self.assertEqual(prefix, 149684224)
+            self.assertEqual(int(f['total_steps']) * int(f[experiment.BATCH]) * 1024, 10 * prefix)
+
+    def test_backtracking_validation_after_overrides(self):
+        for name in experiment.choices():
+            if name == 'adam':
+                continue
+            flags = experiment.resolve(name, ['--normalize_step=False', '--ls_range=7'])['flags']
+            self.assertIs(flags['armijo_linesearch'], True)
+            with self.assertRaisesRegex(ValueError, 'normalize_step'):
+                experiment.resolve(name, ['--normalize_step=True'])
+            with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+                experiment.resolve(name, ['--armijo_linesearch=False'])
+        no_search = ['--linesearch=False', '--armijo_linesearch=0', '--fixed_step_size=.25']
+        experiment.resolve('gn_adam', no_search)
+        with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+            experiment.resolve('pcg_jacobi', no_search)
+        with self.assertRaisesRegex(ValueError, 'armijo_linesearch'):
+            experiment.resolve('gn_adam', no_search + ['--optimizer_type=cg'])
+
     def test_all_presets_and_solver_settings(self):
         self.assertEqual(set(experiment.choices()), {'adam', 'gn_adam', 'gn_muon', 'gn_rmsprop',
                           'gn_sgd', 'pcg_jacobi', 'pcg_interpolated'})
@@ -128,6 +196,8 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(experiment.resolve('gn_sgd', [])['flags']['inner_loop_iter'], 200)
         for name in ('pcg_jacobi', 'pcg_interpolated'):
             f = experiment.resolve(name, [])['flags']
+            self.assertEqual(f['lr_sched'], 'global_cosine')
+            self.assertEqual(f['optimizer.adamw_optimizer.lr_sched'], 'cosine')
             self.assertEqual(f['cg_lambda_final'], -1)
             self.assertEqual(f['cg_lambda_ramp_steps'], 0)
             self.assertEqual(f['cg_lambda_batch_denominator'], 0)
