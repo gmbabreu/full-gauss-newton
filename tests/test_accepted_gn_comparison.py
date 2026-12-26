@@ -75,7 +75,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                      loss_masks=jnp.array([[1, 0], [1, 0], [1, 1], [1, 1], [0, 0]]))
         ls = [dict(solve, input_tokens=solve['input_tokens'] * s) for s in (.5, 1.5)]
         evaluations, pulls, records, captures = [], [], [], []
-        ns = dict(jax=jax, jnp=jnp, linearize=jax.linearize,
+        ns = dict(reuse_inner=False, jax=jax, jnp=jnp, linearize=jax.linearize,
                   linear_transpose=jax.linear_transpose, FLAGS=flags,
                   warnings=warnings, data_shards=1)
         loss_tree = ast.parse((ROOT / 'EasyLM/jax_utils.py').read_text())

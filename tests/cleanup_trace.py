@@ -196,7 +196,7 @@ def trace(root, *, p3=False, trials=False):
                          'accepted_gn_comparison', 'microbatched_loss_fn',
                          'run_linesearch', 'pull_ls_batches_and_baseline'):
                 execute([function(name)], ns)
-            execute(setup, ns)
+            execute([assignment('reuse_inner'), *setup], ns)
             ns['schedule_steps'] = 6 if p3 else 4
             execute([*optimizer_setup, assignment('lr_sched'), assignment('tayl_solver')], ns)
             lr, tx = ns['lr_sched'], ns['tayl_solver']
@@ -222,13 +222,16 @@ def trace(root, *, p3=False, trials=False):
                       sharded_rng=jax.random.PRNGKey(42),
                       sharded_train_step=jax.jit(ns['train_step_gauss_newton']),
                       sharded_gn_quadratic_metrics=jax.jit(ns['gn_quadratic_metrics']))
+            measure = Mock(wraps=ns['sharded_gn_quadratic_metrics'])
+            ns['sharded_gn_quadratic_metrics'] = measure
             train_kernel = ns['sharded_train_step']
             inner_updates = []
 
             def record_inner(*args):
-                st, key, metrics = train_kernel(*args)
+                result = train_kernel(*args)
+                st, key, metrics = result[:3]
                 inner_updates.append(serial(dict(state=state(st), rng=key, metrics=metrics)))
-                return st, key, metrics
+                return result
 
             ns['sharded_train_step'] = record_inner
             # No mesh is needed; only host-side sharding constraints are stubbed.
@@ -261,6 +264,7 @@ def trace(root, *, p3=False, trials=False):
                 initial = reporting.start(ns)
             for step in range(4 if p3 else 3):
                 inner_updates.clear()
+                measure.reset_mock()
                 ns.update(step=step, k=flags.train_batch_growth_interval,
                           solve_batch_size=flags.train_dataset_batch_size,
                           losses=[], pending_record={})
@@ -274,6 +278,8 @@ def trace(root, *, p3=False, trials=False):
                 ns['single_batch_'], ns['single_dataset_metrics_'] = pull('solve')
                 with redirect_stdout(io.StringIO()):
                     execute(ordinary, ns, loop=True)
+                if log_inner:
+                    assert measure.call_count == 1, 'Only the final proposal needs an extra GN evaluation'
                 progress.complete_update()
                 if p3:
                     ns['actual_solve_batch_size'] = ns['solve_batch_size']

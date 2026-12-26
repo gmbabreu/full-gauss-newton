@@ -71,7 +71,8 @@ def test_penalty_free_gradient_and_loss(micro, mu):
     G = J.T @ jax.hessian(loss)(z) @ J
     key = jax.random.PRNGKey(17)
     maxima = {'gradient': 0., 'quadratic': 0., 'parameters': 0., 'removed_penalty': 0., 'final_loss': 0.}
-    for _ in range(10):
+    cached = {'w': p0}
+    for i in range(10):
         d = (actual.params['w'] - p0).reshape(-1)
         gradient = (g + G @ d + mu * d).reshape(3, 4)
         expected_loss = loss(z) + g @ d + .5 * d @ G @ d
@@ -81,7 +82,14 @@ def test_penalty_free_gradient_and_loss(micro, mu):
         maxima['removed_penalty'] = max(maxima['removed_penalty'], float(jnp.abs(legacy_loss - loss(z) - penalty)))
         np.testing.assert_allclose(legacy_loss - loss(z), penalty, atol=1e-7)
         solve_key = key
+        # Match the original post-update diagnostic at the next pre-update iterate.
+        fast, fast_key, fast_metrics, cached, improvement = solve(
+            actual, {'w': p0}, key, batch, jnp.bool_(i == 0), cached)
+        if i:
+            np.testing.assert_array_equal(improvement, previous_improvement)
         actual, key, metrics = solve(actual, {'w': p0}, key, batch, jnp.bool_(True))
+        for x, y in zip(jax.tree.leaves((actual, key, metrics)), jax.tree.leaves((fast, fast_key, fast_metrics))):
+            np.testing.assert_array_equal(x, y)
         maxima['gradient'] = max(maxima['gradient'], float(jnp.max(jnp.abs(actual.last_grad['w'] - gradient))))
         maxima['quadratic'] = max(maxima['quadratic'], float(jnp.abs(metrics['linear_model_loss'] - expected_loss)))
         np.testing.assert_allclose(actual.last_grad['w'], gradient, atol=1e-6)
@@ -89,7 +97,9 @@ def test_penalty_free_gradient_and_loss(micro, mu):
         # Even for K=1 the final diagnostic must use the updated displacement.
         final_d = (actual.params['w'] - p0).reshape(-1)
         final_loss = loss(z) + g @ final_d + .5 * final_d @ G @ final_d
-        logged = measure({'w': p0}, actual.params, solve_key, batch)['gn_quad/inner_loss']
+        diagnostic = measure({'w': p0}, actual.params, solve_key, batch)
+        previous_improvement = diagnostic['gn_quad/loss_improvement']
+        logged = diagnostic['gn_quad/inner_loss']
         maxima['final_loss'] = max(maxima['final_loss'], float(jnp.abs(logged - final_loss)))
         np.testing.assert_allclose(logged, final_loss, atol=1e-6)
         d_expected = (expected - p0).reshape(-1)
