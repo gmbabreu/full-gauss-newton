@@ -16,6 +16,27 @@ from google.cloud import storage
 from EasyLM.jax_utils import tree_apply, float_tensor_to_dtype
 
 
+def cg_state_gathers(state, param_gathers, step_gather):
+    """Moments, warm starts and optional EMA/momentum follow the parameter layout."""
+    def gather_replicated(x):
+        return np.asarray(jax.device_get(x))
+
+    gathers = dict(params=param_gathers, step=step_gather,
+                   cg_first_moment=param_gathers, cg_second_moment=param_gathers,
+                   cg_x0=param_gathers, cg_adam_step=gather_replicated,
+                   sharded_rng=gather_replicated)
+    for key in ('outer_prev_update', 'ema'):
+        if key in state:
+            gathers[key] = param_gathers
+    return gathers
+
+
+def restore_cg_dtypes(state, metadata):
+    """Recover the original leaf dtypes after loading the FP32 bundle."""
+    return unflatten_dict({key: value.astype(metadata['state_dtypes'][key])
+                           for key, value in flatten_dict(state).items()})
+
+
 class StreamingCheckpointer(object):
     """ Custom msgpack checkpointer that saves large train states by serializing
         and saving tensors one by one in a streaming fashion. Avoids running

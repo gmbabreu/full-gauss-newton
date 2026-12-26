@@ -13,9 +13,9 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flax.traverse_util import flatten_dict, unflatten_dict
+from flax.traverse_util import flatten_dict
 from ml_collections import ConfigDict
-from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.checkpoint import StreamingCheckpointer, cg_state_gathers, restore_cg_dtypes
 from EasyLM.data import HuggingfaceDataset
 from EasyLM.training_progress import TrainingProgress, ProcessTiming
 from EasyLM import cg_resume
@@ -86,7 +86,7 @@ class SerializationTests(unittest.TestCase):
             state = update(state, batch)
             progress.complete_update()
         with tempfile.TemporaryDirectory() as directory:
-            namespace = dict(jax=jax, np=np, flatten_dict=flatten_dict, cg_resume=cg_resume,
+            namespace = dict(jax=jax, cg_state_gathers=cg_state_gathers, flatten_dict=flatten_dict, cg_resume=cg_resume,
                 StreamingCheckpointer=StreamingCheckpointer,
                 FLAGS=NS(optimizer_type='cg', outer_momentum_beta=0., weight_average=False),
                 variant={}, flags_config_dict={'cg_lambda_batch_denominator': 20.},
@@ -99,8 +99,7 @@ class SerializationTests(unittest.TestCase):
             path = cg_resume.resolve_resume(directory, exists=True)
             metadata, cursor, marker = cg_resume.read_bundle(path)
             restored = StreamingCheckpointer.load_checkpoint(path)
-            restored = unflatten_dict({key: value.astype(metadata['state_dtypes'][key])
-                                       for key, value in flatten_dict(restored).items()})
+            restored = restore_cg_dtypes(restored, metadata)
             # Production shard functions put restored host arrays back on devices.
             restored = jax.tree.map(jnp.asarray, restored)
             for key in state:
@@ -121,6 +120,16 @@ class SerializationTests(unittest.TestCase):
             self.assertEqual(progress.phase_skipped_tokens, 0)
             self.assertEqual(marker['generation'], 0)
             self.assertEqual(cg_resume.read_bundle(directory + '/milestones/step_2/cg_state_0')[0]['step'], 2)
+
+    def test_cg_optional_state_uses_parameter_gathers(self):
+        params, step = object(), object()
+        for extra in ((), ('ema',), ('outer_prev_update',), ('outer_prev_update', 'ema')):
+            gathers = cg_state_gathers(dict.fromkeys(extra), params, step)
+            self.assertIs(gathers['step'], step)
+            for name in ('outer_prev_update', 'ema'):
+                self.assertEqual(name in gathers, name in extra)
+                if name in extra:
+                    self.assertIs(gathers[name], params)
 
     def test_actual_fetch_helper_counts_and_growth(self):
         data = loader()
