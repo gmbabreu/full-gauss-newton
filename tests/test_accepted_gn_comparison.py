@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from EasyLM.gn_linesearch import run_linesearch, validate_search_flags
 from EasyLM.gn_diagnostics import accepted_gn_comparison, measure_gn_quadratic
 
 
@@ -78,7 +79,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
         ls = [dict(solve, input_tokens=solve['input_tokens'] * s) for s in (.5, 1.5)]
         evaluations, pulls, records, captures = [], [], [], []
         ns = dict(reuse_inner=False, jax=jax, jnp=jnp, FLAGS=flags,
-                  accepted_gn_comparison=accepted_gn_comparison,
+                  accepted_gn_comparison=accepted_gn_comparison, run_linesearch=run_linesearch,
                   warnings=warnings, data_shards=1)
         loss_tree = ast.parse((ROOT / 'EasyLM/jax_utils.py').read_text())
         execute([function('cross_entropy_loss_and_accuracy', loss_tree)], ns)
@@ -155,7 +156,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always')
             execute(main.body[gate_index:gate_index + 2] + [schedule], ns)
-            execute([function('run_linesearch'), function('pull_ls_batches_and_baseline')], ns)
+            execute([function('pull_ls_batches_and_baseline')], ns)
             execute(branch.body if solver == 'cg' else branch.orelse, ns, loop=True)
         return ns, evaluations, pulls, records, caught, loss, solve
 
@@ -243,9 +244,7 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                  if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)]
         self.assertLess(calls.index('validate_search_flags'),
                         calls.index('JaxDistributedConfig.initialize'))
-        ns = {}
-        execute([function('validate_search_flags')], ns)
-        validate = ns['validate_search_flags']
+        validate = validate_search_flags
         # Read the real raw defaults. Omission used to mean grid search.
         defaults = next(n for n in ast.walk(TREE) if isinstance(n, ast.Call)
                         and ast.unparse(n.func) == 'mlxu.define_flags_with_default')

@@ -1,16 +1,71 @@
 """Matrix-free PCG step for the sampled Gauss–Newton quadratic."""
+import math
+import numbers
+
 import jax
 import jax.numpy as jnp
 from jax import linearize, linear_transpose
 from jax.scipy.sparse.linalg import cg
 from jax.sharding import PartitionSpec as PS
 
+from EasyLM import cg_resume
 from EasyLM.gn_diagnostics import gn_quadratic_summary
 from EasyLM.jax_utils import (
     JaxRNG, cross_entropy_loss_and_accuracy_with_weight_decay,
     global_norm, with_sharding_constraint,
 )
 from EasyLM.pcg import estimate_gn_diagonal, gn_jacobi_preconditioner
+
+
+def validate_cg_preconditioner(flags):
+    """Reject combinations outside the fixed damped GN Jacobi system."""
+    if flags.cg_preconditioner not in ('adam_diag', 'gn_jacobi'):
+        raise ValueError('cg_preconditioner must be adam_diag or gn_jacobi')
+    if not math.isfinite(flags.cg_damping_mu) or flags.cg_damping_mu < 0:
+        raise ValueError('cg_damping_mu must be finite and nonnegative')
+    probes = flags.cg_gn_jacobi_probes
+    if isinstance(probes, bool) or not isinstance(probes, numbers.Integral) or probes <= 0:
+        raise ValueError('cg_gn_jacobi_probes must be a positive integer')
+    if flags.cg_preconditioner == 'adam_diag':
+        if flags.cg_damping_mu != 0:
+            raise ValueError('cg_damping_mu requires cg_preconditioner=gn_jacobi')
+        return
+    if flags.optimizer_type != 'cg':
+        raise ValueError('gn_jacobi requires optimizer_type=cg')
+    if flags.cg_damping_mu <= 0:
+        raise ValueError('gn_jacobi requires positive finite cg_damping_mu')
+    if (flags.cg_interpolation_lambda != 1
+            or flags.cg_lambda_batch_denominator != 0
+            or flags.cg_lambda_final != -1 or flags.cg_lambda_ramp_steps != 0):
+        raise ValueError('gn_jacobi requires fixed cg_interpolation_lambda=1 and disabled schedules')
+    if flags.optimizer.adamw_optimizer.b1 != 0:
+        raise ValueError('gn_jacobi requires nested Adam b1=0')
+    if flags.condition_log:
+        raise ValueError('condition_log is not supported with gn_jacobi')
+
+
+def validate_cg_flags(flags):
+    validate_cg_preconditioner(flags)
+    cg_resume.validate_batch_lambda(
+        flags.cg_lambda_batch_denominator, flags.optimizer_type,
+        flags.cg_lambda_final, flags.cg_lambda_ramp_steps,
+        max(flags.train_dataset_batch_size,
+            flags.train_batch_max if flags.train_batch_growth_interval > 0 else 0,
+            flags.train_dataset.huggingface_dataset.batch_size))
+    lambda_schedule_enabled = (
+        flags.cg_lambda_final != -1.0 or flags.cg_lambda_ramp_steps != 0)
+    if flags.optimizer_type != 'cg' and lambda_schedule_enabled:
+        raise ValueError("CG lambda scheduling is only available for optimizer_type='cg'")
+    if flags.optimizer_type == 'cg':
+        if not 0.0 <= flags.cg_interpolation_lambda <= 1.0:
+            raise ValueError("cg_interpolation_lambda must be in [0, 1]")
+        if flags.cg_lambda_final != -1.0:
+            if not 0.0 <= flags.cg_lambda_final <= 1.0:
+                raise ValueError("cg_lambda_final must be in [0, 1]")
+            if flags.cg_lambda_ramp_steps <= 0:
+                raise ValueError("cg_lambda_ramp_steps must be positive when a final lambda is set")
+        elif flags.cg_lambda_ramp_steps != 0:
+            raise ValueError("cg_lambda_ramp_steps requires cg_lambda_final")
 
 
 def build_train_step_cg(model, FLAGS, data_shards, adamw_lr_schedule, *,

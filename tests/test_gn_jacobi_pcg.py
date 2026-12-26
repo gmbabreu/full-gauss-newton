@@ -1,7 +1,5 @@
 """Exercise the real trainer solve on CPU without TPU/service imports."""
 import ast
-import math
-import numbers
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
@@ -196,7 +194,7 @@ class HelpersAndFlagsTest(unittest.TestCase):
         np.testing.assert_allclose(inverse({'a': jnp.ones(3)})['a'], [2., 2., 1/3.5])
 
     def test_validation(self):
-        validate = load('validate_cg_preconditioner', dict(math=math, numbers=numbers))
+        validate = gn_pcg.validate_cg_preconditioner
         validate(flags())
         validate(flags(cg_preconditioner='adam_diag', cg_damping_mu=0.))
         for field, values in {

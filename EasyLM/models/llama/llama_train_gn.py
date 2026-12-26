@@ -1,6 +1,4 @@
 import pprint
-import math
-import numbers
 import warnings
 import json
 from collections import deque
@@ -28,7 +26,10 @@ from flax.traverse_util import flatten_dict, unflatten_dict
 
 from EasyLM.data import DatasetFactory, HuggingfaceDataset
 from EasyLM.training_progress import ProcessTiming, configure_wandb_run, resolve_progress
-from EasyLM.gn_pcg import build_train_step_cg
+from EasyLM.gn_linesearch import (
+    reused_ls_batch, run_linesearch, validate_ls_reuse, validate_search_flags,
+)
+from EasyLM.gn_pcg import build_train_step_cg, validate_cg_flags
 from EasyLM import cg_resume
 from EasyLM import update_geometry
 from EasyLM.condition_diagnostics import (
@@ -41,7 +42,7 @@ from EasyLM.gn_diagnostics import (
     count_params, print_memory_breakdown, update_balance_metrics,
 )
 from EasyLM.training_resume import resume_companion_paths, validate_branch_parent
-from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.checkpoint import StreamingCheckpointer, cg_state_gathers, restore_cg_dtypes
 from EasyLM.gn_optimizers import build_optimizer, get_global_lr_sched
 from EasyLM.optimizers import OptimizerFactory
 from EasyLM.jax_utils import (
@@ -240,33 +241,6 @@ def iterative_gn_microbatch(batch, groups, params0, params, logits_fn,
         batch, groups, contribution, (jnp.float32(0), zero, zero))
 
 
-def validate_cg_preconditioner(flags):
-    """Reject combinations outside the fixed damped GN Jacobi system."""
-    if flags.cg_preconditioner not in ('adam_diag', 'gn_jacobi'):
-        raise ValueError('cg_preconditioner must be adam_diag or gn_jacobi')
-    if not math.isfinite(flags.cg_damping_mu) or flags.cg_damping_mu < 0:
-        raise ValueError('cg_damping_mu must be finite and nonnegative')
-    probes = flags.cg_gn_jacobi_probes
-    if isinstance(probes, bool) or not isinstance(probes, numbers.Integral) or probes <= 0:
-        raise ValueError('cg_gn_jacobi_probes must be a positive integer')
-    if flags.cg_preconditioner == 'adam_diag':
-        if flags.cg_damping_mu != 0:
-            raise ValueError('cg_damping_mu requires cg_preconditioner=gn_jacobi')
-        return
-    if flags.optimizer_type != 'cg':
-        raise ValueError('gn_jacobi requires optimizer_type=cg')
-    if flags.cg_damping_mu <= 0:
-        raise ValueError('gn_jacobi requires positive finite cg_damping_mu')
-    if (flags.cg_interpolation_lambda != 1
-            or flags.cg_lambda_batch_denominator != 0
-            or flags.cg_lambda_final != -1 or flags.cg_lambda_ramp_steps != 0):
-        raise ValueError('gn_jacobi requires fixed cg_interpolation_lambda=1 and disabled schedules')
-    if flags.optimizer.adamw_optimizer.b1 != 0:
-        raise ValueError('gn_jacobi requires nested Adam b1=0')
-    if flags.condition_log:
-        raise ValueError('condition_log is not supported with gn_jacobi')
-
-
 def get_gpu_memory():
     try:
         command = "nvidia-smi --query-gpu=memory.free --format=csv"
@@ -296,22 +270,6 @@ def get_tpu_metrics():
     return out
 
 
-def validate_ls_reuse(config):
-    if config.ls_reuse_lag < 0:
-        raise ValueError('ls_reuse_lag must be nonnegative')
-    if config.ls_reuse_lag and not (
-            config.optimizer_type == 'adamw' and config.gauss_newton
-            and config.single_batch_inner
-            and config.linesearch and config.ls_eval_batches == 1
-            and config.train_batch_growth_interval == 0
-            and config.train_dataset.type == 'huggingface'
-            and not config.train_dataset.huggingface_dataset.pretokenized_dataset_dir
-            and not config.load_dataset_state and not config.cg_resume_state
-            and config.save_model_freq == 0 and config.save_milestone_freq == 0):
-        raise ValueError('LS reuse requires fresh fixed-batch raw-HF single-batch '
-                         'GN-Adam, nonadaptive solve, one LS batch and no checkpoints')
-
-
 def replay_linesearch_iterator(flags, tokenizer):
     """Use a second, uninterrupted shuffle only for fixed-prefix Adam-GN."""
     if not flags.train_dataset.huggingface_dataset.repeat_first_n_tokens:
@@ -327,27 +285,6 @@ def replay_linesearch_iterator(flags, tokenizer):
     config.huggingface_dataset.repeat_first_n_tokens = 0
     config.huggingface_dataset.shuffle_seed += 1
     return iter(DatasetFactory.load_dataset(config, tokenizer))
-
-
-def reused_ls_batch(history, current):
-    """Select before eviction: current at t=0, previous until full, then lagged.
-
-    Store independent NumPy arrays on the host, never donated device buffers.
-    The selected batch is always evaluated afresh at the current parameters.
-    """
-    age = history.maxlen if len(history) == history.maxlen else int(bool(history))
-    selected = history[0] if age == history.maxlen else history[-1] if age else current
-    history.append({key: np.array(value, copy=True) for key, value in current.items()})
-    return selected, age
-
-
-def validate_search_flags(flags):
-    if flags.normalize_step:
-        raise ValueError('normalize_step=True was retired. Use the legacy revision for normalized runs.')
-    # CG always evaluates candidates, even when a fixed step overrides the result.
-    if (flags.linesearch or flags.optimizer_type == 'cg') and not flags.armijo_linesearch:
-        raise ValueError('Grid search was retired. Set --armijo_linesearch=True for backtracking '
-                         'or use the legacy revision to reproduce a grid run.')
 
 
 def main(argv):
@@ -405,27 +342,7 @@ def main(argv):
         raise ValueError("outer decay requires non-adaptive Muon-GN and weight_average=False")
     if FLAGS.train_batch_growth_interval < 0:
         raise ValueError("train_batch_growth_interval must be nonnegative")
-    validate_cg_preconditioner(FLAGS)
-    cg_resume.validate_batch_lambda(
-        FLAGS.cg_lambda_batch_denominator, FLAGS.optimizer_type,
-        FLAGS.cg_lambda_final, FLAGS.cg_lambda_ramp_steps,
-        max(FLAGS.train_dataset_batch_size,
-            FLAGS.train_batch_max if FLAGS.train_batch_growth_interval > 0 else 0,
-            FLAGS.train_dataset.huggingface_dataset.batch_size))
-    lambda_schedule_enabled = (
-        FLAGS.cg_lambda_final != -1.0 or FLAGS.cg_lambda_ramp_steps != 0)
-    if FLAGS.optimizer_type != 'cg' and lambda_schedule_enabled:
-        raise ValueError("CG lambda scheduling is only available for optimizer_type='cg'")
-    if FLAGS.optimizer_type == 'cg':
-        if not 0.0 <= FLAGS.cg_interpolation_lambda <= 1.0:
-            raise ValueError("cg_interpolation_lambda must be in [0, 1]")
-        if FLAGS.cg_lambda_final != -1.0:
-            if not 0.0 <= FLAGS.cg_lambda_final <= 1.0:
-                raise ValueError("cg_lambda_final must be in [0, 1]")
-            if FLAGS.cg_lambda_ramp_steps <= 0:
-                raise ValueError("cg_lambda_ramp_steps must be positive when a final lambda is set")
-        elif FLAGS.cg_lambda_ramp_steps != 0:
-            raise ValueError("cg_lambda_ramp_steps requires cg_lambda_final")
+    validate_cg_flags(FLAGS)
 
     output_dir = os.path.join(FLAGS.output_dir, FLAGS.experiment_id)
     variant = mlxu.get_user_flags(FLAGS, FLAGS_DEF)
@@ -1049,19 +966,11 @@ def main(argv):
             state = dict(params=train_state.params, step=train_state.step,
                          cg_first_moment=cg_first_moment, cg_second_moment=cg_second_moment,
                          cg_x0=cg_x0, cg_adam_step=cg_adam_step, sharded_rng=sharded_rng)
-            def gather_replicated(x):
-                return np.asarray(jax.device_get(x))
-
-            state_gathers = dict(params=cg_param_gathers, step=gather_fns.step,
-                cg_first_moment=cg_param_gathers, cg_second_moment=cg_param_gathers,
-                cg_x0=cg_param_gathers, cg_adam_step=gather_replicated,
-                sharded_rng=gather_replicated)
             if FLAGS.outer_momentum_beta > 0.0:
                 state['outer_prev_update'] = outer_prev_update
-                state_gathers['outer_prev_update'] = cg_param_gathers
             if FLAGS.weight_average:
                 state['ema'] = ema
-                state_gathers['ema'] = cg_param_gathers
+            state_gathers = cg_state_gathers(state, cg_param_gathers, gather_fns.step)
             metadata['state_dtypes'] = {key: str(value.dtype)
                 for key, value in flatten_dict(state).items()}
             metadata['process_timing'] = dict(timing.metrics(),
@@ -1147,8 +1056,7 @@ def main(argv):
             if cg_state_path.startswith('gs://'):
                 cg_state_path = load_from_gcs(cg_state_path, os.path.join(FLAGS.tmp_dir, 'cg_resume.msgpack'))
             restored_cg = checkpointer.load_checkpoint(cg_state_path, shard_fns=state_shards)
-            restored_cg = unflatten_dict({key: value.astype(cg_metadata['state_dtypes'][key])
-                for key, value in flatten_dict(restored_cg).items()})
+            restored_cg = restore_cg_dtypes(restored_cg, cg_metadata)
             train_state = train_state.replace(params=restored_cg['params'], step=restored_cg['step'])
             restored_step = int(jax.device_get(restored_cg['step']))
             restored_adam_step = int(jax.device_get(restored_cg['cg_adam_step']))
@@ -1443,42 +1351,6 @@ def main(argv):
 
 
             # Fetch only the solve batch below; no unused advance of the data cursor.
-        
-            # ------------------------------------------------------------------
-            # Shared line-search helpers for the iterative and CG solvers.
-            # ------------------------------------------------------------------
-            def run_linesearch(base_params, dir, ls_batches, ls_rngs, init_step=None):
-                losses = []
-                step_size = init_step if init_step is not None else FLAGS.armijo_init_step
-                best_loss = float("inf")
-                best_step_size = step_size
-                patience = FLAGS.patience
-                bad = 0
-                while step_size > 1e-6:
-                    updated_params = jax.tree_util.tree_map(
-                        lambda x, y: x + step_size * y, base_params, dir
-                    )
-                    updated_params = apply_outer_decay(base_params, updated_params)
-                    accumulated_loss = 0.0
-                    for batch, subrng in zip(ls_batches, ls_rngs):
-                        loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                        accumulated_loss += loss
-                    average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
-                    print(f"step={step_size:.6f}  loss={average_loss:.6f}")
-                    losses.append((step_size, average_loss))
-                    if average_loss < best_loss:
-                        best_loss = average_loss
-                        best_step_size = step_size
-                        bad = 0
-                    else:
-                        bad += 1
-                    if bad >= patience:
-                        break
-                    step_size *= FLAGS.armijo_beta
-                step_size = best_step_size
-                print(f"Chosen step size: {step_size:.6f}\n")
-                return step_size, losses
-
             def pull_ls_batches_and_baseline(sharded_rng, base_params, dataset):
                 exit_flag = False
                 num_ls_batches = FLAGS.ls_eval_batches if FLAGS.ls_eval_batches > 0 else FLAGS.inner_loop_iter
@@ -1587,7 +1459,9 @@ def main(argv):
                         outer_prev_update,
                     )
 
-                step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                step_size, losses = run_linesearch(
+                    train_state.params, dir, ls_batches, ls_rngs, flags=FLAGS,
+                    microbatched_loss_fn=microbatched_loss_fn, apply_outer_decay=apply_outer_decay)
                 effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
                 print("Step size:", effective_step_size)
 
@@ -1729,7 +1603,9 @@ def main(argv):
                             jax.device_get(update_balance_metrics(dir)),
                             step=step,
                         )
-                    step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                    step_size, losses = run_linesearch(
+                        train_state.params, dir, ls_batches, ls_rngs, flags=FLAGS,
+                        microbatched_loss_fn=microbatched_loss_fn, apply_outer_decay=apply_outer_decay)
 
                     effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
                     print("Step size:", effective_step_size)

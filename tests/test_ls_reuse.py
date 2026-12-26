@@ -7,21 +7,22 @@ import unittest
 
 import numpy as np
 
+from EasyLM.gn_linesearch import reused_ls_batch, validate_ls_reuse
+
 
 SOURCE = Path(__file__).resolve().parents[1] / 'EasyLM/models/llama/llama_train_gn.py'
 
 
 def trainer_functions():
     tree = ast.parse(SOURCE.read_text())
-    names = {'reused_ls_batch', 'validate_ls_reuse', 'pull_ls_batches_and_baseline'}
     functions = [node for node in ast.walk(tree)
-                 if isinstance(node, ast.FunctionDef) and node.name in names]
+                 if isinstance(node, ast.FunctionDef) and node.name == 'pull_ls_batches_and_baseline']
     # Bind the nested function's enclosing state in the test namespace instead.
     class BindState(ast.NodeTransformer):
         def visit_Nonlocal(self, node):
             return ast.copy_location(ast.Global(names=node.names), node)
     module = BindState().visit(ast.Module(body=functions, type_ignores=[]))
-    ns = {'np': np}
+    ns = {'reused_ls_batch': reused_ls_batch}
     exec(compile(module, str(SOURCE), 'exec'), ns)
     return ns
 
@@ -34,7 +35,7 @@ def batch(step):
 
 class ReuseTests(unittest.TestCase):
     def test_startup_lag_and_host_copy(self):
-        select = trainer_functions()['reused_ls_batch']
+        select = reused_ls_batch
         for lag in (1, 3, 100):
             history = deque(maxlen=lag)
             for step in range(2 * lag + 3):
@@ -85,7 +86,7 @@ class ReuseTests(unittest.TestCase):
         self.assertEqual(ns['ls_reused_tokens'], 202 * 6)
 
     def test_unsupported_modes_fail_before_training(self):
-        validate = trainer_functions()['validate_ls_reuse']
+        validate = validate_ls_reuse
         def config():
             return NS(ls_reuse_lag=100, optimizer_type='adamw', gauss_newton=True,
                       single_batch_inner=True, linesearch=True,
