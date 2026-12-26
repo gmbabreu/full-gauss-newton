@@ -15,6 +15,73 @@ from EasyLM import matrix_condition, matrix_spectrum
 from EasyLM.multihost_spectrum import gather_product, run_spectrum
 
 
+def supports_condition_diagnostics(optimizer_type, gauss_newton):
+    """Whether the selected solver exposes the frozen Gauss--Newton operator."""
+    return optimizer_type == 'cg' or (
+        gauss_newton and optimizer_type in ('adamw', 'muon', 'sgd'))
+
+
+def should_run_condition_diagnostics(enabled, step, start_step, every):
+    """Schedule post-update diagnostics by completed-update number."""
+    return enabled and (step == start_step or (step + 1) % every == 0)
+
+
+def run_post_update_condition_diagnostics(
+        diagnostics, train_state, batch, *, step, cg_diagonal=None,
+        effective_lambda=None, safe_adam_lr=None):
+    """Diagnose committed raw model parameters on an already-fetched batch."""
+    return diagnostics.run(
+        train_state.params, batch, step=step, cg_diagonal=cg_diagonal,
+        effective_lambda=effective_lambda, safe_adam_lr=safe_adam_lr)
+
+
+def validate_condition_diagnostics(flags):
+    if flags.condition_log:
+        if not supports_condition_diagnostics(
+                flags.optimizer_type, flags.gauss_newton):
+            raise ValueError(
+                'Condition diagnostics support CG, Adam-GN, Muon-GN, and SGD-GN only')
+        if flags.condition_every <= 0:
+            raise ValueError('condition cadence must be positive')
+        if (flags.spectrum_endpoint_maxiter < 3
+                or flags.spectrum_endpoint_num_starts < 2):
+            raise ValueError('Condition diagnostics require positive budgets, '
+                             'at least three outer iterations, and two starts')
+        if not 0 < flags.spectrum_endpoint_agreement_tol < 1 \
+                or not 0 < flags.spectrum_endpoint_residual_tol < 1:
+            raise ValueError('Condition validation tolerances must be in (0, 1)')
+        if flags.optimizer_type == 'cg' and (
+                flags.spectrum_inverse_cg_maxiter <= 0
+                or not 0 < flags.spectrum_inverse_cg_tol < 1):
+            raise ValueError('Condition inverse iteration needs a positive CG '
+                             'budget and a tolerance in (0, 1)')
+        if not (0 < flags.spectrum_top_k <= flags.spectrum_restart_keep
+                < flags.spectrum_max_basis):
+            raise ValueError('invalid spectrum top-k/restart/basis settings')
+        if flags.spectrum_check_every <= 0:
+            raise ValueError('spectrum check cadence must be positive')
+        if (flags.spectrum_max_validation_attempts <= 0
+                or int(flags.spectrum_max_validation_attempts)
+                != flags.spectrum_max_validation_attempts):
+            raise ValueError('spectrum validation attempt budget must be a positive integer')
+        if (not np.isfinite(flags.spectrum_max_seconds)
+                or flags.spectrum_max_seconds < 0):
+            raise ValueError('spectrum elapsed-time budget must be finite and nonnegative')
+
+
+def cg_condition_kwargs(beta2, cg_adam_step, cg_second_moment, cg_metrics):
+    beta2_correction = 1.0 - beta2 ** int(
+        jax.device_get(cg_adam_step))
+    return dict(
+        cg_diagonal=jax.tree.map(
+            lambda moment: jnp.sqrt(moment / beta2_correction) + 1e-8,
+            cg_second_moment),
+        effective_lambda=float(jax.device_get(
+            cg_metrics['cg_lambda_effective'])),
+        safe_adam_lr=max(float(jax.device_get(
+            cg_metrics['adamw_learning_rate'])), 1e-12))
+
+
 class ConditionDiagnostics:
     """Reusable controller with explicit trainer-provided dependencies."""
 

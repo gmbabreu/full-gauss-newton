@@ -31,10 +31,14 @@ from EasyLM.training_progress import ProcessTiming, configure_wandb_run, resolve
 from EasyLM.gn_pcg import build_train_step_cg
 from EasyLM import cg_resume
 from EasyLM import update_geometry
-from EasyLM.condition_diagnostics import ConditionDiagnostics
+from EasyLM.condition_diagnostics import (
+    ConditionDiagnostics, cg_condition_kwargs, run_post_update_condition_diagnostics,
+    should_run_condition_diagnostics, supports_condition_diagnostics,
+    validate_condition_diagnostics,
+)
 from EasyLM.gn_diagnostics import (
     accepted_gn_comparison, gn_quadratic_summary, measure_gn_quadratic,
-    update_balance_metrics,
+    count_params, print_memory_breakdown, update_balance_metrics,
 )
 from EasyLM.training_resume import resume_companion_paths, validate_branch_parent
 from EasyLM.checkpoint import StreamingCheckpointer
@@ -183,26 +187,6 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
 )
 
 
-def supports_condition_diagnostics(optimizer_type, gauss_newton):
-    """Whether the selected solver exposes the frozen Gauss--Newton operator."""
-    return optimizer_type == 'cg' or (
-        gauss_newton and optimizer_type in ('adamw', 'muon', 'sgd'))
-
-
-def should_run_condition_diagnostics(enabled, step, start_step, every):
-    """Schedule post-update diagnostics by completed-update number."""
-    return enabled and (step == start_step or (step + 1) % every == 0)
-
-
-def run_post_update_condition_diagnostics(
-        diagnostics, train_state, batch, *, step, cg_diagonal=None,
-        effective_lambda=None, safe_adam_lr=None):
-    """Diagnose committed raw model parameters on an already-fetched batch."""
-    return diagnostics.run(
-        train_state.params, batch, step=step, cg_diagonal=cg_diagonal,
-        effective_lambda=effective_lambda, safe_adam_lr=safe_adam_lr)
-
-
 def microbatch_groups(batch_size, n_requested, data_shards):
     if batch_size <= 0 or data_shards <= 0 or batch_size % data_shards:
         raise ValueError('Batch must be positive and divisible by data shards')
@@ -291,25 +275,6 @@ def get_gpu_memory():
         return memory_free_values
     except Exception:
         return [0]
-
-def is_embedding_param(param_name, param_value):
-    if 'embedding' in param_name:
-        return True
-    return False
-
-def count_params(params):
-    non_embedding_count = 0
-    total_count = 0
-
-    for param_name, param_value in jax.tree_util.tree_leaves_with_path(params):
-        # print(param_name[-1].key, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        total_count += jnp.prod(jnp.array(param_value.size))
-        if not is_embedding_param(param_name[-1].key, param_value):
-            non_embedding_count += jnp.prod(jnp.array(param_value.size))
-
-    # print(non_embedding_count)
-    return total_count, non_embedding_count
-
 
 
 def get_tpu_metrics():
@@ -429,37 +394,7 @@ def main(argv):
                       'outer_momentum_beta=0 and '
                       'outer_weight_decay=0; existing GN diagnostics remain enabled.')
 
-    if FLAGS.condition_log:
-        if not supports_condition_diagnostics(
-                FLAGS.optimizer_type, FLAGS.gauss_newton):
-            raise ValueError(
-                'Condition diagnostics support CG, Adam-GN, Muon-GN, and SGD-GN only')
-        if FLAGS.condition_every <= 0:
-            raise ValueError('condition cadence must be positive')
-        if (FLAGS.spectrum_endpoint_maxiter < 3
-                or FLAGS.spectrum_endpoint_num_starts < 2):
-            raise ValueError('Condition diagnostics require positive budgets, '
-                             'at least three outer iterations, and two starts')
-        if not 0 < FLAGS.spectrum_endpoint_agreement_tol < 1 \
-                or not 0 < FLAGS.spectrum_endpoint_residual_tol < 1:
-            raise ValueError('Condition validation tolerances must be in (0, 1)')
-        if FLAGS.optimizer_type == 'cg' and (
-                FLAGS.spectrum_inverse_cg_maxiter <= 0
-                or not 0 < FLAGS.spectrum_inverse_cg_tol < 1):
-            raise ValueError('Condition inverse iteration needs a positive CG '
-                             'budget and a tolerance in (0, 1)')
-        if not (0 < FLAGS.spectrum_top_k <= FLAGS.spectrum_restart_keep
-                < FLAGS.spectrum_max_basis):
-            raise ValueError('invalid spectrum top-k/restart/basis settings')
-        if FLAGS.spectrum_check_every <= 0:
-            raise ValueError('spectrum check cadence must be positive')
-        if (FLAGS.spectrum_max_validation_attempts <= 0
-                or int(FLAGS.spectrum_max_validation_attempts)
-                != FLAGS.spectrum_max_validation_attempts):
-            raise ValueError('spectrum validation attempt budget must be a positive integer')
-        if (not np.isfinite(FLAGS.spectrum_max_seconds)
-                or FLAGS.spectrum_max_seconds < 0):
-            raise ValueError('spectrum elapsed-time budget must be finite and nonnegative')
+    validate_condition_diagnostics(FLAGS)
 
     if not 0.0 <= FLAGS.outer_weight_decay < 1.0:
         raise ValueError("outer_weight_decay must satisfy 0 <= rho < 1")
@@ -1046,19 +981,7 @@ def main(argv):
                 stderr=sp.DEVNULL, text=True).strip()
         except (OSError, sp.CalledProcessError):
             commit = None
-        solver_keys = (
-            'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_sgd_momentum', 'inner_b1', 'inner_b2',
-            'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
-            'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
-            'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
-            'cg_tol', 'cg_atol', 'cg_maxiter', 'cg_interpolation_lambda',
-            'cg_lambda_batch_denominator', 'cg_lambda_final', 'cg_lambda_ramp_steps',
-            'seed', 'linesearch', 'fixed_step_size', 'ls_range',
-            'armijo_linesearch', 'armijo_beta', 'armijo_init_step')
         solver_config = flags_config_dict.to_dict()
-        if 'inner_loop_wd' in solver_config and FLAGS.optimizer_type == 'cg':
-            solver_keys += ('inner_loop_wd',)
         return dict(
             format_version=update_geometry.FORMAT_VERSION,
             checkpoint_uri=init_checkpoint_path, repository_commit=commit,
@@ -1072,7 +995,7 @@ def main(argv):
                 model_config=llama_config.to_dict(), compute_dtype=FLAGS.dtype,
                 parameter_dtype=FLAGS.param_dtype, cg_n_micro=FLAGS.n_micro,
                 data_shards=data_shards, microbatch_groups=[list(group) for group in groups]),
-            solver={key: solver_config[key] for key in solver_keys},
+            solver=update_geometry.solver_metadata(solver_config, FLAGS.optimizer_type),
             iteration_budget=(FLAGS.cg_maxiter if FLAGS.optimizer_type == 'cg'
                               else FLAGS.inner_loop_iter))
 
@@ -1234,27 +1157,13 @@ def main(argv):
             if restored_adam_step != restored_step:
                 raise ValueError('CG Adam step does not match outer step')
 
-        # param_count = sum(x.size for x in jax.tree_leaves(train_state.params))
         param_count, param_count_nonembed = count_params(train_state.params)
         param_count = jax.device_get(param_count)
         param_count_nonembed = jax.device_get(param_count_nonembed)
 
         flags_config_dict['param_count'] = param_count
         flags_config_dict['param_count_nonembed'] = param_count_nonembed
-        # Memory breakdown diagnostic
-        param_mem_gb = param_count * 4 / 1e9  # fp32 = 4 bytes
-        optimizer_mem_gb = param_count * 4 * 2 / 1e9  # muon: ~2x params for momentum
-        hbm_info = jax.local_devices()[0].memory_stats()
-        total_hbm_gb = hbm_info.get("bytes_limit", 0) / 1e9
-        used_hbm_gb = hbm_info.get("bytes_in_use", 0) / 1e9
-        print(f"\n=== Memory Breakdown ===")
-        print(f"  Parameters:          {param_mem_gb:.2f} GB ({param_count/1e6:.1f}M params @ fp32)")
-        print(f"  Optimizer state est: {optimizer_mem_gb:.2f} GB")
-        print(f"  Static total est:    {param_mem_gb + optimizer_mem_gb:.2f} GB")
-        print(f"  HBM used at init:    {used_hbm_gb:.2f} GB / {total_hbm_gb:.2f} GB total")
-        print(f"  HBM for activations: ~{total_hbm_gb - used_hbm_gb:.2f} GB remaining for activations")
-        print(f"  Per-chip batch size: {FLAGS.train_dataset_batch_size // jax.device_count()}")
-        print(f"========================\n")
+        print_memory_breakdown(param_count, FLAGS.train_dataset_batch_size)
 
         progress = resolve_progress(
             FLAGS.log_step_offset, FLAGS.log_token_offset,
@@ -1919,16 +1828,9 @@ def main(argv):
             if do_condition:
                 condition_kwargs = {}
                 if FLAGS.optimizer_type == 'cg':
-                    beta2_correction = 1.0 - FLAGS.optimizer.adamw_optimizer.b2 ** int(
-                        jax.device_get(cg_adam_step))
-                    condition_kwargs = dict(
-                        cg_diagonal=jax.tree.map(
-                            lambda moment: jnp.sqrt(moment / beta2_correction) + 1e-8,
-                            cg_second_moment),
-                        effective_lambda=float(jax.device_get(
-                            cg_metrics['cg_lambda_effective'])),
-                        safe_adam_lr=max(float(jax.device_get(
-                            cg_metrics['adamw_learning_rate'])), 1e-12))
+                    condition_kwargs = cg_condition_kwargs(
+                        FLAGS.optimizer.adamw_optimizer.b2, cg_adam_step,
+                        cg_second_moment, cg_metrics)
                 try:
                     condition_metrics = run_post_update_condition_diagnostics(
                         diagnostics, train_state, condition_batch,

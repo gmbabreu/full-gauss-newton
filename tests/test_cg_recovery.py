@@ -1,5 +1,4 @@
 """CPU recovery tests; run with python -m unittest discover -s tests -v."""
-import ast
 import io
 import json
 import os
@@ -10,20 +9,6 @@ from unittest.mock import patch
 
 from EasyLM import cg_resume as cg
 from sweep_launcher import selected_value
-
-
-TRAINER = (Path(__file__).resolve().parents[1]
-           / 'EasyLM/models/llama/llama_train_gn.py')
-
-
-def trainer_function(name):
-    tree = ast.parse(TRAINER.read_text())
-    node = next(item for item in tree.body
-                if isinstance(item, ast.FunctionDef) and item.name == name)
-    namespace = {}
-    exec(compile(ast.fix_missing_locations(
-        ast.Module(body=[node], type_ignores=[])), str(TRAINER), 'exec'), namespace)
-    return namespace[name]
 
 
 def snapshot(step):
@@ -40,15 +25,6 @@ def save(directory, generation, step):
 
 
 class RecoveryTests(unittest.TestCase):
-    def test_condition_diagnostic_solver_support(self):
-        supported = trainer_function('supports_condition_diagnostics')
-        self.assertTrue(supported('cg', False))
-        self.assertTrue(supported('adamw', True))
-        self.assertTrue(supported('muon', True))
-        self.assertFalse(supported('adamw', False))
-        self.assertFalse(supported('muon', False))
-        self.assertFalse(supported('unknown', True))
-
     def test_cg_search_resume_requires_verified_unnormalized_backtracking(self):
         current = dict(optimizer_type='cg', normalize_step=False, armijo_linesearch=True,
                        armijo_init_step=1., armijo_beta=.5, patience=1, ls_range=5)

@@ -19,6 +19,7 @@ from ml_collections import ConfigDict
 
 from EasyLM import update_geometry as geometry
 from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.condition_diagnostics import supports_condition_diagnostics
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -293,8 +294,7 @@ def test_export_restrictions(override):
                load_checkpoint='trainstate_params::checkpoint', cg_resume_state='')
     for key, value in override.items():
         setattr(flags, key, value)
-    ns = dict(FLAGS=flags)
-    execute([function('supports_condition_diagnostics')], ns)
+    ns = dict(FLAGS=flags, supports_condition_diagnostics=supports_condition_diagnostics)
     guard = next(node for node in function('main').body if isinstance(node, ast.If)
                  and ast.unparse(node.test) == 'FLAGS.export_update_geometry')
     with pytest.raises(ValueError):

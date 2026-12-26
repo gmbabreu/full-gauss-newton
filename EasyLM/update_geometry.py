@@ -15,6 +15,23 @@ PRODUCT_FILE = 'g_direction.msgpack'
 METADATA_FILE = 'metadata.json'
 
 
+def solver_metadata(solver_config, optimizer_type):
+    """Keep the original solver fields for exported direction comparisons."""
+    solver_keys = (
+        'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
+        'inner_sgd_momentum', 'inner_b1', 'inner_b2',
+        'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
+        'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
+        'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
+        'cg_tol', 'cg_atol', 'cg_maxiter', 'cg_interpolation_lambda',
+        'cg_lambda_batch_denominator', 'cg_lambda_final', 'cg_lambda_ramp_steps',
+        'seed', 'linesearch', 'fixed_step_size', 'ls_range',
+        'armijo_linesearch', 'armijo_beta', 'armijo_init_step')
+    if 'inner_loop_wd' in solver_config and optimizer_type == 'cg':
+        solver_keys += ('inner_loop_wd',)
+    return {key: solver_config[key] for key in solver_keys}
+
+
 def fingerprint_leaves(leaves):
     """SHA256 of ordered (path, array) leaves, including shape and native dtype.
 

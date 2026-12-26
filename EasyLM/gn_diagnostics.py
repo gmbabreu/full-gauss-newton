@@ -155,3 +155,31 @@ def accepted_gn_comparison(metrics, base_params, updated_params, solve_batch,
         comparison['gn_quad/accepted_actual_improvement_linesearch'] = (
             baseline_loss - float(jax.device_get(candidate_loss)))
     return comparison
+
+
+def count_params(params):
+    non_embedding_count = 0
+    total_count = 0
+
+    for param_name, param_value in jax.tree_util.tree_leaves_with_path(params):
+        total_count += jnp.prod(jnp.array(param_value.size))
+        if 'embedding' not in param_name[-1].key:
+            non_embedding_count += jnp.prod(jnp.array(param_value.size))
+
+    return total_count, non_embedding_count
+
+
+def print_memory_breakdown(param_count, train_batch_size):
+    param_mem_gb = param_count * 4 / 1e9  # fp32 = 4 bytes
+    optimizer_mem_gb = param_count * 4 * 2 / 1e9  # muon: ~2x params for momentum
+    hbm_info = jax.local_devices()[0].memory_stats()
+    total_hbm_gb = hbm_info.get("bytes_limit", 0) / 1e9
+    used_hbm_gb = hbm_info.get("bytes_in_use", 0) / 1e9
+    print(f"\n=== Memory Breakdown ===")
+    print(f"  Parameters:          {param_mem_gb:.2f} GB ({param_count/1e6:.1f}M params @ fp32)")
+    print(f"  Optimizer state est: {optimizer_mem_gb:.2f} GB")
+    print(f"  Static total est:    {param_mem_gb + optimizer_mem_gb:.2f} GB")
+    print(f"  HBM used at init:    {used_hbm_gb:.2f} GB / {total_hbm_gb:.2f} GB total")
+    print(f"  HBM for activations: ~{total_hbm_gb - used_hbm_gb:.2f} GB remaining for activations")
+    print(f"  Per-chip batch size: {train_batch_size // jax.device_count()}")
+    print(f"========================\n")
