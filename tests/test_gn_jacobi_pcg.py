@@ -5,14 +5,14 @@ import numbers
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
 from jax.scipy.sparse.linalg import cg
 import numpy as np
 
-from EasyLM import cg_resume
-from EasyLM.gn_diagnostics import gn_quadratic_summary
+from EasyLM import cg_resume, gn_pcg
 from EasyLM.pcg import estimate_gn_diagonal, gn_jacobi_preconditioner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,13 +60,6 @@ class TrainerSolveTest(unittest.TestCase):
 
     def solve(self, config=None, *, lr=.03, moments=1., warm=None, inspect=False, compiled=False):
         config = config or flags()
-        ns = dict(jax=jax, jnp=jnp, FLAGS=config, data_shards=1,
-                  with_sharding_constraint=lambda x, spec: x, PS=lambda *args: None,
-                  linearize=jax.linearize, linear_transpose=jax.linear_transpose,
-                  adamw_lr_schedule=lambda step: jnp.float32(lr), global_norm=norm,
-                  get_gpu_memory=lambda: [0], estimate_gn_diagonal=estimate_gn_diagonal,
-                  gn_jacobi_preconditioner=gn_jacobi_preconditioner)
-
         def model_apply(params, inputs, deterministic):
             z = inputs @ params['w']
             return NS(logits=jnp.stack((z, jnp.zeros_like(z)), axis=-1))
@@ -75,11 +68,13 @@ class TrainerSolveTest(unittest.TestCase):
             values = -jnp.take_along_axis(jax.nn.log_softmax(logits), targets[:, None], axis=-1)[:, 0]
             return jnp.mean(values * masks), jnp.float32(0)
 
-        ns.update(model=NS(apply=model_apply), gn_quadratic_summary=gn_quadratic_summary,
-                  cross_entropy_loss_and_accuracy_with_weight_decay=loss)
-        load('JaxRNG', ns, ast.parse((ROOT / 'EasyLM/jax_utils.py').read_text()))
-        for name in ('microbatch_groups', 'weighted_microbatch_sum'):
-            load(name, ns)
+        ns = dict(jax=jax)
+        step = gn_pcg.build_train_step_cg(
+            NS(apply=model_apply), config, 1, lambda step: jnp.float32(lr),
+            microbatch_groups=load('microbatch_groups', ns),
+            weighted_microbatch_sum=load('weighted_microbatch_sum', ns),
+            get_gpu_memory=lambda: [0],
+        )
         captured = {}
 
         def checked_cg(operator, rhs, **kwargs):
@@ -96,16 +91,16 @@ class TrainerSolveTest(unittest.TestCase):
             captured['estimates'] = captured.get('estimates', 0) + 1
             return estimate_gn_diagonal(*args)
 
-        ns['estimate_gn_diagonal'] = counted_estimate
-        ns['cg'] = checked_cg
-        step = load('train_step_cg', ns)
         if compiled:
             step = jax.jit(step)
-        result = step(self.params, {'w': jnp.full(2, moments)},
-                      {'w': jnp.full(2, moments)},
-                      warm if warm is not None else {'w': jnp.zeros(2)},
-                      jnp.int32(2), jnp.int32(0), jax.random.PRNGKey(17),
-                      self.batch, 0., config.cg_interpolation_lambda)
+        with patch.multiple(gn_pcg, cg=checked_cg, estimate_gn_diagonal=counted_estimate,
+                            cross_entropy_loss_and_accuracy_with_weight_decay=loss,
+                            global_norm=norm, with_sharding_constraint=lambda x, spec: x):
+            result = step(self.params, {'w': jnp.full(2, moments)},
+                          {'w': jnp.full(2, moments)},
+                          warm if warm is not None else {'w': jnp.zeros(2)},
+                          jnp.int32(2), jnp.int32(0), jax.random.PRNGKey(17),
+                          self.batch, 0., config.cg_interpolation_lambda)
         return result, captured
 
     def test_dense_system_microbatch_damping_and_raw_metrics(self):
