@@ -70,6 +70,8 @@ def trace(root, *, p3=False, trials=False):
     growth = next(n for n in ast.walk(main) if isinstance(n, ast.If)
                   and ast.unparse(n.test) == 'k > 0')
     from cleanup_reporting import Reporting, cg_trace, definitions, payloads
+    diagnostics = next(node for node in tree.body if isinstance(node, ast.ImportFrom)
+                       and node.module == 'EasyLM.gn_diagnostics')
     setup = definitions(tree)
     if p3:
         reporting = Reporting(main, execute)
@@ -191,12 +193,11 @@ def trace(root, *, p3=False, trials=False):
                 execute([function(name, utils)], ns)
             for name in ('microbatch_groups',
                          'weighted_microbatch_sum', 'iterative_gn_microbatch',
-                         'train_step_gauss_newton', 'gn_quadratic_summary',
-                         'measure_gn_quadratic', 'gn_quadratic_metrics',
-                         'accepted_gn_comparison', 'microbatched_loss_fn',
+                         'train_step_gauss_newton', 'gn_quadratic_metrics',
+                         'microbatched_loss_fn',
                          'run_linesearch', 'pull_ls_batches_and_baseline'):
                 execute([function(name)], ns)
-            execute([assignment('reuse_inner'), *setup], ns)
+            execute([diagnostics, assignment('reuse_inner'), *setup], ns)
             ns['schedule_steps'] = 6 if p3 else 4
             execute([*optimizer_setup, assignment('lr_sched'), assignment('tayl_solver')], ns)
             lr, tx = ns['lr_sched'], ns['tayl_solver']

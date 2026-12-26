@@ -12,6 +12,7 @@ from jax.scipy.sparse.linalg import cg
 import numpy as np
 
 from EasyLM import cg_resume
+from EasyLM.gn_diagnostics import gn_quadratic_summary
 from EasyLM.pcg import estimate_gn_diagonal, gn_jacobi_preconditioner
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,10 +75,10 @@ class TrainerSolveTest(unittest.TestCase):
             values = -jnp.take_along_axis(jax.nn.log_softmax(logits), targets[:, None], axis=-1)[:, 0]
             return jnp.mean(values * masks), jnp.float32(0)
 
-        ns.update(model=NS(apply=model_apply),
+        ns.update(model=NS(apply=model_apply), gn_quadratic_summary=gn_quadratic_summary,
                   cross_entropy_loss_and_accuracy_with_weight_decay=loss)
         load('JaxRNG', ns, ast.parse((ROOT / 'EasyLM/jax_utils.py').read_text()))
-        for name in ('microbatch_groups', 'weighted_microbatch_sum', 'gn_quadratic_summary'):
+        for name in ('microbatch_groups', 'weighted_microbatch_sum'):
             load(name, ns)
         captured = {}
 

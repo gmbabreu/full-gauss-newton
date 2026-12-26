@@ -16,6 +16,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from EasyLM.gn_diagnostics import accepted_gn_comparison, measure_gn_quadratic
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAINER = ROOT / 'EasyLM/models/llama/llama_train_gn.py'
@@ -75,8 +77,8 @@ class AcceptedGNComparisonTest(unittest.TestCase):
                      loss_masks=jnp.array([[1, 0], [1, 0], [1, 1], [1, 1], [0, 0]]))
         ls = [dict(solve, input_tokens=solve['input_tokens'] * s) for s in (.5, 1.5)]
         evaluations, pulls, records, captures = [], [], [], []
-        ns = dict(reuse_inner=False, jax=jax, jnp=jnp, linearize=jax.linearize,
-                  linear_transpose=jax.linear_transpose, FLAGS=flags,
+        ns = dict(reuse_inner=False, jax=jax, jnp=jnp, FLAGS=flags,
+                  accepted_gn_comparison=accepted_gn_comparison,
                   warnings=warnings, data_shards=1)
         loss_tree = ast.parse((ROOT / 'EasyLM/jax_utils.py').read_text())
         execute([function('cross_entropy_loss_and_accuracy', loss_tree)], ns)
@@ -92,13 +94,12 @@ class AcceptedGNComparisonTest(unittest.TestCase):
             return ce(logits(params, batch), batch['target_tokens'], batch['loss_masks'])
 
         def quadratic(base, candidate, rng, batch):
-            return ns['measure_gn_quadratic'](
+            return measure_gn_quadratic(
                 lambda p: logits(p, batch),
                 lambda z: ce(z, batch['target_tokens'], batch['loss_masks'])[0],
                 base, candidate)
 
-        for name in ('gn_quadratic_summary', 'measure_gn_quadratic',
-                     'accepted_gn_comparison', 'microbatch_groups', 'microbatched_loss_fn'):
+        for name in ('microbatch_groups', 'microbatched_loss_fn'):
             execute([function(name)], ns)
         ns['parallel_loss_fn'] = jax.jit(loss)
         micro_loss = ns['microbatched_loss_fn']
