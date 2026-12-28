@@ -17,16 +17,6 @@ from EasyLM.condition_diagnostics import ConditionDiagnostics
 TRAINER = Path(__file__).resolve().parents[1] / 'EasyLM/models/llama/llama_train_gn.py'
 
 
-def trainer_function(name):
-    tree = ast.parse(TRAINER.read_text())
-    node = next(item for item in tree.body
-                if isinstance(item, ast.FunctionDef) and item.name == name)
-    namespace = {}
-    exec(compile(ast.fix_missing_locations(
-        ast.Module(body=[node], type_ignores=[])), str(TRAINER), 'exec'), namespace)
-    return namespace[name]
-
-
 class ConditionRoutingTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
@@ -294,8 +284,17 @@ class ConditionRoutingTest(unittest.TestCase):
             controller.run(self.params, {}, step=0)
         release.assert_not_called()
 
+    def test_condition_diagnostic_solver_support(self):
+        supported = condition_diagnostics.supports_condition_diagnostics
+        self.assertTrue(supported('cg', False))
+        self.assertTrue(supported('adamw', True))
+        self.assertTrue(supported('muon', True))
+        self.assertFalse(supported('adamw', False))
+        self.assertFalse(supported('muon', False))
+        self.assertFalse(supported('unknown', True))
+
     def test_completed_update_condition_schedule(self):
-        scheduled = trainer_function('should_run_condition_diagnostics')
+        scheduled = condition_diagnostics.should_run_condition_diagnostics
         self.assertEqual(
             [step for step in range(201)
              if scheduled(True, step, 0, 100)], [0, 99, 199])
@@ -310,8 +309,9 @@ class ConditionRoutingTest(unittest.TestCase):
         self.assertFalse(scheduled(False, 0, 0, 100))
 
     def test_post_update_wrapper_uses_raw_params_batch_and_solve_metadata(self):
-        run = trainer_function('run_post_update_condition_diagnostics')
-        node = next(item for item in ast.parse(TRAINER.read_text()).body
+        run = condition_diagnostics.run_post_update_condition_diagnostics
+        source = Path(condition_diagnostics.__file__).read_text()
+        node = next(item for item in ast.parse(source).body
                     if isinstance(item, ast.FunctionDef)
                     and item.name == 'run_post_update_condition_diagnostics')
         names = {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}

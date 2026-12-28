@@ -23,6 +23,7 @@ import optax
 
 def trace(root, *, p3=False, trials=False):
     sys.path.insert(0, str(root))
+    from EasyLM.gn_linesearch import run_linesearch
     from EasyLM.jax_utils import CustomTrainState
     from EasyLM.training_progress import TrainingProgress, configure_wandb_run
     sys.path.insert(0, str(root / 'scripts'))
@@ -70,6 +71,8 @@ def trace(root, *, p3=False, trials=False):
     growth = next(n for n in ast.walk(main) if isinstance(n, ast.If)
                   and ast.unparse(n.test) == 'k > 0')
     from cleanup_reporting import Reporting, cg_trace, definitions, payloads
+    diagnostics = next(node for node in tree.body if isinstance(node, ast.ImportFrom)
+                       and node.module == 'EasyLM.gn_diagnostics')
     setup = definitions(tree)
     if p3:
         reporting = Reporting(main, execute)
@@ -184,19 +187,17 @@ def trace(root, *, p3=False, trials=False):
                       data_shards=1, get_gpu_memory=lambda: [0], wandb=wandb,
                       LLaMAConfigurator=NS(rng_keys=lambda: ['dropout']),
                       do_condition=False, do_accepted_gn=True, geometry_exported=False,
-                      ls_reused_tokens=0, dataset=None,
+                      ls_reused_tokens=0, dataset=None, run_linesearch=run_linesearch,
                       apply_outer_decay=lambda base, updated: updated)
             for name in ('JaxRNG', 'cross_entropy_loss_and_accuracy',
                          'cross_entropy_loss_and_accuracy_with_weight_decay', 'global_norm'):
                 execute([function(name, utils)], ns)
             for name in ('microbatch_groups',
                          'weighted_microbatch_sum', 'iterative_gn_microbatch',
-                         'train_step_gauss_newton', 'gn_quadratic_summary',
-                         'measure_gn_quadratic', 'gn_quadratic_metrics',
-                         'accepted_gn_comparison', 'microbatched_loss_fn',
-                         'run_linesearch', 'pull_ls_batches_and_baseline'):
+                         'train_step_gauss_newton', 'gn_quadratic_metrics',
+                         'microbatched_loss_fn', 'pull_ls_batches_and_baseline'):
                 execute([function(name)], ns)
-            execute([assignment('reuse_inner'), *setup], ns)
+            execute([diagnostics, assignment('reuse_inner'), *setup], ns)
             ns['schedule_steps'] = 6 if p3 else 4
             execute([*optimizer_setup, assignment('lr_sched'), assignment('tayl_solver')], ns)
             lr, tx = ns['lr_sched'], ns['tayl_solver']

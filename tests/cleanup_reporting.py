@@ -101,6 +101,7 @@ def cg_trace(root, reporting, branch, execute, function):
     sys.path.insert(0, str(root / 'tests'))
     from test_gn_jacobi_pcg import TrainerSolveTest, flags, norm
     from test_accepted_gn_comparison import State
+    from EasyLM.gn_linesearch import run_linesearch
     from EasyLM.training_progress import TrainingProgress
 
     # Use the trainer's direction, momentum, search and logging code after solve.
@@ -129,7 +130,8 @@ def cg_trace(root, reporting, branch, execute, function):
                   do_accepted_gn=False, baseline_loss=norm(case.params), ls_batches=[case.batch],
                   ls_rngs=[jax.random.PRNGKey(5)], apply_outer_decay=lambda p, q: q,
                   microbatched_loss_fn=lambda p, *args: (norm(p), None))
-        execute([function('microbatch_groups'), function('run_linesearch')], ns)
+        ns['run_linesearch'] = run_linesearch
+        execute([function('microbatch_groups')], ns)
         reporting.setup(ns, progress)
         updates = []
         for step in (0, 1):

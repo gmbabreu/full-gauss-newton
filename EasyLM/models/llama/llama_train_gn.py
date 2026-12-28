@@ -1,6 +1,4 @@
 import pprint
-import math
-import numbers
 import warnings
 import json
 from collections import deque
@@ -24,17 +22,27 @@ from jax.experimental.pjit import pjit
 from jax.sharding import PartitionSpec as PS
 from transformers import AutoTokenizer
 from flax.traverse_util import flatten_dict, unflatten_dict
-from jax.scipy.sparse.linalg import cg
 
 
 from EasyLM.data import DatasetFactory, HuggingfaceDataset
 from EasyLM.training_progress import ProcessTiming, configure_wandb_run, resolve_progress
-from EasyLM.pcg import estimate_gn_diagonal, gn_jacobi_preconditioner
+from EasyLM.gn_linesearch import (
+    reused_ls_batch, run_linesearch, validate_ls_reuse, validate_search_flags,
+)
+from EasyLM.gn_pcg import build_train_step_cg, validate_cg_flags
 from EasyLM import cg_resume
 from EasyLM import update_geometry
-from EasyLM.condition_diagnostics import ConditionDiagnostics
+from EasyLM.condition_diagnostics import (
+    ConditionDiagnostics, cg_condition_kwargs, run_post_update_condition_diagnostics,
+    should_run_condition_diagnostics, supports_condition_diagnostics,
+    validate_condition_diagnostics,
+)
+from EasyLM.gn_diagnostics import (
+    accepted_gn_comparison, gn_quadratic_summary, measure_gn_quadratic,
+    count_params, print_memory_breakdown, update_balance_metrics,
+)
 from EasyLM.training_resume import resume_companion_paths, validate_branch_parent
-from EasyLM.checkpoint import StreamingCheckpointer
+from EasyLM.checkpoint import StreamingCheckpointer, cg_state_gathers, restore_cg_dtypes
 from EasyLM.gn_optimizers import build_optimizer, get_global_lr_sched
 from EasyLM.optimizers import OptimizerFactory
 from EasyLM.jax_utils import (
@@ -180,179 +188,6 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
 )
 
 
-@jax.jit
-def update_balance_metrics(direction):
-    flat = flatten_dict(direction)
-    metrics = {}
-    groups = {"all": [], "hidden": []}
-
-    for path, value in flat.items():
-        x = value.astype(jnp.float32)
-        special = (
-            path[-1] == "embedding"
-            or "lm_head" in path
-        )
-        groups["all"].append(x)
-        if not special:
-            groups["hidden"].append(x)
-
-        if x.ndim == 2:
-            name = "/".join(path)
-            metrics[f"update_balance/matrix_rms/{name}"] = (
-                jnp.sqrt(jnp.mean(jnp.square(x)))
-            )
-
-    def cv2(variance, mean):
-        # Define zero-update imbalance as zero; avoid an arbitrary epsilon.
-        denominator = jnp.where(mean > 0, mean * mean, 1.0)
-        return variance / denominator
-
-    for group, leaves in groups.items():
-        if not leaves:
-            continue
-
-        prefix = f"update_balance/{group}"
-        count = sum(x.size for x in leaves)
-        mean_abs = sum(jnp.sum(jnp.abs(x)) for x in leaves) / count
-        mean_square = sum(jnp.sum(jnp.square(x)) for x in leaves) / count
-        coordinate_variance = jnp.maximum(
-            mean_square - mean_abs * mean_abs, 0.0
-        )
-        metrics[f"{prefix}/coordinate_abs_variance"] = coordinate_variance
-        metrics[f"{prefix}/coordinate_abs_cv2"] = cv2(
-            coordinate_variance, mean_abs
-        )
-
-        matrices = [x for x in leaves if x.ndim == 2]
-        if matrices:
-            norms = jnp.stack([
-                jnp.sqrt(jnp.sum(jnp.square(x))) for x in matrices
-            ])
-            rms = jnp.stack([
-                norm / jnp.sqrt(float(x.size))
-                for norm, x in zip(norms, matrices)
-            ])
-            metrics[f"{prefix}/matrix_frobenius_variance"] = jnp.var(norms)
-            metrics[f"{prefix}/matrix_rms_cv2"] = cv2(
-                jnp.var(rms), jnp.mean(rms)
-            )
-
-    return metrics
-
-
-def gn_quadratic_summary(direction, gradient, g_direction):
-    """Predicted data-loss improvements for a raw displacement; no applied scale."""
-    def dot(left, right):
-        return sum(jnp.sum(x.astype(jnp.float32) * y.astype(jnp.float32))
-                   for x, y in zip(jax.tree.leaves(left), jax.tree.leaves(right)))
-
-    a = dot(gradient, direction)
-    b = dot(direction, g_direction)
-    finite = jnp.isfinite(a) & jnp.isfinite(b)
-    positive = finite & (b > 0)
-    alpha = jnp.maximum(0.0, -a / jnp.where(positive, b, 1.0))
-    optimal_positive = (-0.5 * a) * alpha
-    optimal = jnp.where(
-        positive, optimal_positive,
-        jnp.where(finite & (b == 0) & (a >= 0), 0.0, jnp.nan))
-    optimal = jnp.where(jnp.isfinite(optimal), optimal, jnp.nan)
-    residual = jax.tree.map(
-        lambda g, gd: g.astype(jnp.float32) + gd.astype(jnp.float32),
-        gradient, g_direction)
-    g_norm = jnp.sqrt(dot(gradient, gradient))
-    relative_residual = jnp.where(
-        g_norm > 0,
-        jnp.sqrt(dot(residual, residual)) / jnp.where(g_norm > 0, g_norm, 1.0),
-        jnp.nan)
-    return {
-        'gn_quad/g_dot_d': a,
-        'gn_quad/d_G_d': b,
-        'gn_quad/loss_improvement': -a - 0.5 * b,
-        'gn_quad/optimal_scaled_loss_improvement': optimal,
-        'gn_quad/final_relative_residual': relative_residual,
-    }
-
-
-def measure_gn_quadratic(logits_fn, logits_loss, params0, final_params):
-    """Read the final iterate against the frozen, penalty-free GN quadratic."""
-    direction = jax.tree.map(lambda p, p0: p - p0, final_params, params0)
-    logits0, jvp_fn = linearize(logits_fn, params0)
-    grad_loss = jax.grad(logits_loss)
-    logit_gradient, h_jd = jax.jvp(grad_loss, (logits0,), (jvp_fn(direction),))
-    pullback = linear_transpose(jvp_fn, params0)
-    gradient = pullback(logit_gradient)[0]
-    g_direction = pullback(h_jd)[0]
-    summary = gn_quadratic_summary(direction, gradient, g_direction)
-    summary['gn_quad/inner_loss'] = logits_loss(logits0) - summary['gn_quad/loss_improvement']
-    return summary
-
-
-def accepted_gn_comparison(metrics, base_params, updated_params, solve_batch,
-                           solve_rng, effective_step_size, microbatched_loss_fn,
-                           n_micro, *, losses=None, baseline_loss=None,
-                           ls_batches=None, ls_rngs=None):
-    """Compare the accepted raw-direction step without consuming data or RNG."""
-    alpha = float(jax.device_get(effective_step_size))
-    a = metrics['gn_quad/g_dot_d']
-    b = metrics['gn_quad/d_G_d']
-    base_loss, _ = microbatched_loss_fn(
-        base_params, solve_batch, solve_rng, n_micro)
-    accepted_loss, _ = microbatched_loss_fn(
-        updated_params, solve_batch, solve_rng, n_micro)
-                               
-    predicted_improvement = -alpha * (a + 0.5 * alpha * b)
-    actual_improvement = base_loss - accepted_loss
-
-    # A ratio is meaningful only for a finite, appreciable predicted decrease.
-    valid = (
-        jnp.isfinite(predicted_improvement)
-        & jnp.isfinite(actual_improvement)
-        & (predicted_improvement > 1e-6)
-    )
-    safe_denominator = jnp.where(valid, predicted_improvement, 1.0)
-    quadratic_fidelity = jnp.where(
-        valid, actual_improvement / safe_denominator, jnp.nan
-    )
-
-    comparison = {
-        'gn_quad/accepted_predicted_improvement': predicted_improvement,
-        'gn_quad/accepted_actual_improvement_solve': actual_improvement,
-        'gn_quad/quadratic_fidelity': quadratic_fidelity,
-    }
-    if losses is not None:
-        # Compare the numeric scale, never the rounded W&B metric tag.
-        candidate_loss = next((loss for scale, loss in losses
-                               if float(jax.device_get(scale)) == alpha), None)
-        if candidate_loss is None:
-            # A fixed-step override may not have been tested by line search.
-            candidate_loss = sum(microbatched_loss_fn(
-                updated_params, batch, rng, n_micro)[0]
-                for batch, rng in zip(ls_batches, ls_rngs)) / len(ls_batches)
-        comparison['gn_quad/accepted_actual_improvement_linesearch'] = (
-            baseline_loss - float(jax.device_get(candidate_loss)))
-    return comparison
-
-
-def supports_condition_diagnostics(optimizer_type, gauss_newton):
-    """Whether the selected solver exposes the frozen Gauss--Newton operator."""
-    return optimizer_type == 'cg' or (
-        gauss_newton and optimizer_type in ('adamw', 'muon', 'sgd'))
-
-
-def should_run_condition_diagnostics(enabled, step, start_step, every):
-    """Schedule post-update diagnostics by completed-update number."""
-    return enabled and (step == start_step or (step + 1) % every == 0)
-
-
-def run_post_update_condition_diagnostics(
-        diagnostics, train_state, batch, *, step, cg_diagonal=None,
-        effective_lambda=None, safe_adam_lr=None):
-    """Diagnose committed raw model parameters on an already-fetched batch."""
-    return diagnostics.run(
-        train_state.params, batch, step=step, cg_diagonal=cg_diagonal,
-        effective_lambda=effective_lambda, safe_adam_lr=safe_adam_lr)
-
-
 def microbatch_groups(batch_size, n_requested, data_shards):
     if batch_size <= 0 or data_shards <= 0 or batch_size % data_shards:
         raise ValueError('Batch must be positive and divisible by data shards')
@@ -406,33 +241,6 @@ def iterative_gn_microbatch(batch, groups, params0, params, logits_fn,
         batch, groups, contribution, (jnp.float32(0), zero, zero))
 
 
-def validate_cg_preconditioner(flags):
-    """Reject combinations outside the fixed damped GN Jacobi system."""
-    if flags.cg_preconditioner not in ('adam_diag', 'gn_jacobi'):
-        raise ValueError('cg_preconditioner must be adam_diag or gn_jacobi')
-    if not math.isfinite(flags.cg_damping_mu) or flags.cg_damping_mu < 0:
-        raise ValueError('cg_damping_mu must be finite and nonnegative')
-    probes = flags.cg_gn_jacobi_probes
-    if isinstance(probes, bool) or not isinstance(probes, numbers.Integral) or probes <= 0:
-        raise ValueError('cg_gn_jacobi_probes must be a positive integer')
-    if flags.cg_preconditioner == 'adam_diag':
-        if flags.cg_damping_mu != 0:
-            raise ValueError('cg_damping_mu requires cg_preconditioner=gn_jacobi')
-        return
-    if flags.optimizer_type != 'cg':
-        raise ValueError('gn_jacobi requires optimizer_type=cg')
-    if flags.cg_damping_mu <= 0:
-        raise ValueError('gn_jacobi requires positive finite cg_damping_mu')
-    if (flags.cg_interpolation_lambda != 1
-            or flags.cg_lambda_batch_denominator != 0
-            or flags.cg_lambda_final != -1 or flags.cg_lambda_ramp_steps != 0):
-        raise ValueError('gn_jacobi requires fixed cg_interpolation_lambda=1 and disabled schedules')
-    if flags.optimizer.adamw_optimizer.b1 != 0:
-        raise ValueError('gn_jacobi requires nested Adam b1=0')
-    if flags.condition_log:
-        raise ValueError('condition_log is not supported with gn_jacobi')
-
-
 def get_gpu_memory():
     try:
         command = "nvidia-smi --query-gpu=memory.free --format=csv"
@@ -441,25 +249,6 @@ def get_gpu_memory():
         return memory_free_values
     except Exception:
         return [0]
-
-def is_embedding_param(param_name, param_value):
-    if 'embedding' in param_name:
-        return True
-    return False
-
-def count_params(params):
-    non_embedding_count = 0
-    total_count = 0
-
-    for param_name, param_value in jax.tree_util.tree_leaves_with_path(params):
-        # print(param_name[-1].key, is_embedding_param(param_name[-1].key, param_value), jnp.prod(jnp.array(param_value.size)))
-        total_count += jnp.prod(jnp.array(param_value.size))
-        if not is_embedding_param(param_name[-1].key, param_value):
-            non_embedding_count += jnp.prod(jnp.array(param_value.size))
-
-    # print(non_embedding_count)
-    return total_count, non_embedding_count
-
 
 
 def get_tpu_metrics():
@@ -481,22 +270,6 @@ def get_tpu_metrics():
     return out
 
 
-def validate_ls_reuse(config):
-    if config.ls_reuse_lag < 0:
-        raise ValueError('ls_reuse_lag must be nonnegative')
-    if config.ls_reuse_lag and not (
-            config.optimizer_type == 'adamw' and config.gauss_newton
-            and config.single_batch_inner
-            and config.linesearch and config.ls_eval_batches == 1
-            and config.train_batch_growth_interval == 0
-            and config.train_dataset.type == 'huggingface'
-            and not config.train_dataset.huggingface_dataset.pretokenized_dataset_dir
-            and not config.load_dataset_state and not config.cg_resume_state
-            and config.save_model_freq == 0 and config.save_milestone_freq == 0):
-        raise ValueError('LS reuse requires fresh fixed-batch raw-HF single-batch '
-                         'GN-Adam, nonadaptive solve, one LS batch and no checkpoints')
-
-
 def replay_linesearch_iterator(flags, tokenizer):
     """Use a second, uninterrupted shuffle only for fixed-prefix Adam-GN."""
     if not flags.train_dataset.huggingface_dataset.repeat_first_n_tokens:
@@ -512,27 +285,6 @@ def replay_linesearch_iterator(flags, tokenizer):
     config.huggingface_dataset.repeat_first_n_tokens = 0
     config.huggingface_dataset.shuffle_seed += 1
     return iter(DatasetFactory.load_dataset(config, tokenizer))
-
-
-def reused_ls_batch(history, current):
-    """Select before eviction: current at t=0, previous until full, then lagged.
-
-    Store independent NumPy arrays on the host, never donated device buffers.
-    The selected batch is always evaluated afresh at the current parameters.
-    """
-    age = history.maxlen if len(history) == history.maxlen else int(bool(history))
-    selected = history[0] if age == history.maxlen else history[-1] if age else current
-    history.append({key: np.array(value, copy=True) for key, value in current.items()})
-    return selected, age
-
-
-def validate_search_flags(flags):
-    if flags.normalize_step:
-        raise ValueError('normalize_step=True was retired. Use the legacy revision for normalized runs.')
-    # CG always evaluates candidates, even when a fixed step overrides the result.
-    if (flags.linesearch or flags.optimizer_type == 'cg') and not flags.armijo_linesearch:
-        raise ValueError('Grid search was retired. Set --armijo_linesearch=True for backtracking '
-                         'or use the legacy revision to reproduce a grid run.')
 
 
 def main(argv):
@@ -579,37 +331,7 @@ def main(argv):
                       'outer_momentum_beta=0 and '
                       'outer_weight_decay=0; existing GN diagnostics remain enabled.')
 
-    if FLAGS.condition_log:
-        if not supports_condition_diagnostics(
-                FLAGS.optimizer_type, FLAGS.gauss_newton):
-            raise ValueError(
-                'Condition diagnostics support CG, Adam-GN, Muon-GN, and SGD-GN only')
-        if FLAGS.condition_every <= 0:
-            raise ValueError('condition cadence must be positive')
-        if (FLAGS.spectrum_endpoint_maxiter < 3
-                or FLAGS.spectrum_endpoint_num_starts < 2):
-            raise ValueError('Condition diagnostics require positive budgets, '
-                             'at least three outer iterations, and two starts')
-        if not 0 < FLAGS.spectrum_endpoint_agreement_tol < 1 \
-                or not 0 < FLAGS.spectrum_endpoint_residual_tol < 1:
-            raise ValueError('Condition validation tolerances must be in (0, 1)')
-        if FLAGS.optimizer_type == 'cg' and (
-                FLAGS.spectrum_inverse_cg_maxiter <= 0
-                or not 0 < FLAGS.spectrum_inverse_cg_tol < 1):
-            raise ValueError('Condition inverse iteration needs a positive CG '
-                             'budget and a tolerance in (0, 1)')
-        if not (0 < FLAGS.spectrum_top_k <= FLAGS.spectrum_restart_keep
-                < FLAGS.spectrum_max_basis):
-            raise ValueError('invalid spectrum top-k/restart/basis settings')
-        if FLAGS.spectrum_check_every <= 0:
-            raise ValueError('spectrum check cadence must be positive')
-        if (FLAGS.spectrum_max_validation_attempts <= 0
-                or int(FLAGS.spectrum_max_validation_attempts)
-                != FLAGS.spectrum_max_validation_attempts):
-            raise ValueError('spectrum validation attempt budget must be a positive integer')
-        if (not np.isfinite(FLAGS.spectrum_max_seconds)
-                or FLAGS.spectrum_max_seconds < 0):
-            raise ValueError('spectrum elapsed-time budget must be finite and nonnegative')
+    validate_condition_diagnostics(FLAGS)
 
     if not 0.0 <= FLAGS.outer_weight_decay < 1.0:
         raise ValueError("outer_weight_decay must satisfy 0 <= rho < 1")
@@ -620,27 +342,7 @@ def main(argv):
         raise ValueError("outer decay requires non-adaptive Muon-GN and weight_average=False")
     if FLAGS.train_batch_growth_interval < 0:
         raise ValueError("train_batch_growth_interval must be nonnegative")
-    validate_cg_preconditioner(FLAGS)
-    cg_resume.validate_batch_lambda(
-        FLAGS.cg_lambda_batch_denominator, FLAGS.optimizer_type,
-        FLAGS.cg_lambda_final, FLAGS.cg_lambda_ramp_steps,
-        max(FLAGS.train_dataset_batch_size,
-            FLAGS.train_batch_max if FLAGS.train_batch_growth_interval > 0 else 0,
-            FLAGS.train_dataset.huggingface_dataset.batch_size))
-    lambda_schedule_enabled = (
-        FLAGS.cg_lambda_final != -1.0 or FLAGS.cg_lambda_ramp_steps != 0)
-    if FLAGS.optimizer_type != 'cg' and lambda_schedule_enabled:
-        raise ValueError("CG lambda scheduling is only available for optimizer_type='cg'")
-    if FLAGS.optimizer_type == 'cg':
-        if not 0.0 <= FLAGS.cg_interpolation_lambda <= 1.0:
-            raise ValueError("cg_interpolation_lambda must be in [0, 1]")
-        if FLAGS.cg_lambda_final != -1.0:
-            if not 0.0 <= FLAGS.cg_lambda_final <= 1.0:
-                raise ValueError("cg_lambda_final must be in [0, 1]")
-            if FLAGS.cg_lambda_ramp_steps <= 0:
-                raise ValueError("cg_lambda_ramp_steps must be positive when a final lambda is set")
-        elif FLAGS.cg_lambda_ramp_steps != 0:
-            raise ValueError("cg_lambda_ramp_steps requires cg_lambda_final")
+    validate_cg_flags(FLAGS)
 
     output_dir = os.path.join(FLAGS.output_dir, FLAGS.experiment_id)
     variant = mlxu.get_user_flags(FLAGS, FLAGS_DEF)
@@ -1014,290 +716,6 @@ def main(argv):
         return rng_generator(), metrics
         
 
-    def train_step_cg(
-        params0,          # base parameters θ_0 for this outer step
-        first_moment,     # persistent Adam first moment m_{t-1}
-        second_moment,    # persistent Adam second moment s_{t-1}
-        cg_x0,            # warm-start for CG (previous parameter-space solution)
-        adam_step,        # outer step count, used for bias correction
-        outer_step,       # same counter, used for the LR schedule
-        rng,
-        batch,
-        wd,
-        scheduled_lambda,
-    ):
-        rng_generator = JaxRNG(rng)
-        batch_ = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
-
-        # Partition by per-device rows. Unequal groups have distinct static slice
-        # sizes, while every global slice remains evenly data-sharded.
-        batch_size = batch_['input_tokens'].shape[0]
-        _, groups = microbatch_groups(batch_size, FLAGS.n_micro, data_shards)
-
-        def gradient_contribution(mb):
-            def f_mb(p):
-                return model.apply(p, mb['input_tokens'], deterministic=True).logits
-
-            def scalar_loss_mb(logits):
-                return cross_entropy_loss_and_accuracy_with_weight_decay(
-                    logits, mb['target_tokens'], params0, params0,
-                    mb['loss_masks'], weight_decay=wd)[0]
-
-            logits0_mb, jvp_fn_mb = linearize(f_mb, params0)
-            # Reuse the solve-batch forward pass for Q(0).
-            loss0_mb, g0_mb = jax.value_and_grad(scalar_loss_mb)(logits0_mb)
-            return loss0_mb, linear_transpose(jvp_fn_mb, params0)(g0_mb)[0]
-
-        loss0, b_param = weighted_microbatch_sum(
-            batch_, groups, gradient_contribution,
-            (jnp.float32(0), jax.tree.map(jnp.zeros_like, params0)))
-
-        # ── Adam EMA updates ──────────────────────────────────────────
-        #
-        # Both moments are updated once per outer step  using the full-batch gradient b_param
-        # The bias-corrected moments are used to construct the CG right-hand side and the Adam diagonal preconditioner.
-        new_adam_step = adam_step + 1
-        adam_lr = adamw_lr_schedule(outer_step)
-
-        # First moment: exponential moving average of b_param (the gradient).
-        new_first_moment = jax.tree_util.tree_map(
-            lambda m, g: FLAGS.optimizer.adamw_optimizer.b1 * m
-            + (1.0 - FLAGS.optimizer.adamw_optimizer.b1) * g,
-            first_moment,
-            b_param,
-        )
-
-        # Second moment: exponential moving average of b_param^2 (the gradient variance).
-        new_second_moment = jax.tree_util.tree_map(
-            lambda s, g: FLAGS.optimizer.adamw_optimizer.b2 * s
-            + (1.0 - FLAGS.optimizer.adamw_optimizer.b2) * jnp.square(g),
-            second_moment,
-            b_param,
-        )
-
-        # Bias corrections for Adam: account for the zero-initialization of moments.
-        beta1_correction = 1.0 - jnp.power(
-            jnp.asarray(FLAGS.optimizer.adamw_optimizer.b1, dtype=jnp.float32),
-            new_adam_step,
-        )
-        beta2_correction = 1.0 - jnp.power(
-            jnp.asarray(FLAGS.optimizer.adamw_optimizer.b2, dtype=jnp.float32),
-            new_adam_step,
-        )
-
-        # ── build the CG right-hand side ─────────────────────────────
-        # Build the Adam-based CG RHS: -m_hat_t.
-        rhs = jax.tree_util.tree_map(
-            lambda m: -m / beta1_correction,
-            new_first_moment,
-        )
-
-        
-        adam_eps = jnp.asarray(1e-8, dtype=jnp.float32)
-
-        interpolation_lambda = jnp.asarray(scheduled_lambda, dtype=jnp.float32)
-
-        # Protect against division by zero at the first warmup step.
-        safe_adam_lr = jnp.maximum(
-            adam_lr,
-            jnp.asarray(1e-12, dtype=jnp.float32),
-        )
-
-        # ── Adam Interpolation ────────────────────────────
-        #
-        # The interpolated operator is A_t(v) = λG + (1-λ)/η * D_t, where:
-        #   G   = J^T H J   (Gauss-Newton curvature)
-        #   D_t = diag(sqrt(s_hat_t) + eps)   (Adam second-moment diagonal)
-        def apply_D_inv(tree):
-            """
-            Apply the inverse Adam diagonal D_t^{-1} elementwise:
-        
-                D_t = sqrt(s_hat_t) + eps
-        
-                D_t^{-1} v = v / (sqrt(s_hat_t) + eps).
-        
-            The diagonal is never materialized; the operation is applied lazily
-            to the parameter pytree.
-            """
-            return jax.tree_util.tree_map(
-                lambda value, second_moment: (
-                    value / (
-                        jnp.sqrt(second_moment / beta2_correction)
-                        + adam_eps
-                    )
-                ),
-                tree,
-                new_second_moment,
-            )
-
-        def apply_G(v):
-            """Apply the weighted full-batch Gauss--Newton operator."""
-            def curvature_contribution(mb):
-                def f_mb(p):
-                    return model.apply(p, mb['input_tokens'], deterministic=True).logits
-
-                def scalar_loss_mb(logits):
-                    return cross_entropy_loss_and_accuracy_with_weight_decay(
-                        logits, mb['target_tokens'], params0, params0,
-                        mb['loss_masks'], weight_decay=wd)[0]
-
-                logits0_mb, jvp_fn_mb = linearize(f_mb, params0)
-                grad_loss = jax.grad(scalar_loss_mb)
-                jt_fn_mb = linear_transpose(jvp_fn_mb, params0)
-                logits_v_mb = jvp_fn_mb(v)
-                _, hv_mb = jax.jvp(grad_loss, (logits0_mb,), (logits_v_mb,))
-                return jt_fn_mb(hv_mb)[0]
-
-            return weighted_microbatch_sum(
-                batch_, groups, curvature_contribution,
-                jax.tree.map(jnp.zeros_like, params0))
-
-        # ── CG operator Av ────────────────────────────────
-        # Av(v) computes A_t(v) = λ G v + (1-λ)/η D_t v.
-        # CG calls this repeatedly to solve A_t x = rhs.
-        def Av(v):
-            Gv_param = apply_G(v)
-            # Add the Adam diagonal contribution: (1-λ)/η * I
-            return jax.tree_util.tree_map(
-                lambda gv, vi, second_moment: (
-                    interpolation_lambda * gv
-                    + (
-                        (1.0 - interpolation_lambda)
-                        / safe_adam_lr
-                    )
-                    * (
-                        jnp.sqrt(second_moment / beta2_correction)
-                        + adam_eps
-                    )
-                    * vi
-                ),
-                Gv_param,
-                v,
-                new_second_moment,
-            )
-
-        apply_preconditioner = apply_D_inv
-        if FLAGS.cg_preconditioner == 'gn_jacobi':
-            # Derive probes without consuming the training RNG stream. Estimate
-            # raw G once, outside CG; damping is added after batch reduction.
-            probe_rng = jax.random.fold_in(rng, 0x474E4A)
-            diagonal = estimate_gn_diagonal(
-                apply_G, params0, probe_rng, FLAGS.cg_gn_jacobi_probes)
-            apply_preconditioner = gn_jacobi_preconditioner(
-                diagonal, FLAGS.cg_damping_mu)
-            rhs = jax.tree.map(lambda g: -g, b_param)
-
-            def Av(v):
-                return jax.tree.map(
-                    lambda gv, vi: gv + FLAGS.cg_damping_mu * vi,
-                    apply_G(v), v)
-
-        # Solve with the fixed inverse preconditioner selected above. The
-        # default uses Adam interpolation; Jacobi uses (G + mu I)x = -g.
-        x, _ = cg(
-            Av,
-            rhs,
-            x0=cg_x0,
-            tol=FLAGS.cg_tol,
-            atol=FLAGS.cg_atol,
-            maxiter=FLAGS.cg_maxiter,
-            M=apply_preconditioner,
-        )
-
-        # Compute residual for logging 
-        # relative_residual = ||A x - rhs|| / ||rhs||
-        residual = jax.tree_util.tree_map(
-            lambda ax, rhs_leaf: ax - rhs_leaf,
-            Av(x),
-            rhs,
-        )
-        
-        residual_norm = global_norm(residual)
-        rhs_norm = global_norm(rhs)
-        relative_residual = residual_norm / (rhs_norm + 1e-12)        
-
-        # ── Apply update with decoupled weight decay ──────────────────
-        #
-        # Full parameter update:
-        #   θ_new = θ_0 + x - adam_fraction * η * λ_wd * θ_0
-        # where adam_fraction = (1 - λ) scales the AdamW weight decay by how
-        # much of the operator is the Adam diagonal (vs the GN term).
-        adam_fraction = 1.0 - interpolation_lambda
-        weight_decay = jnp.asarray(
-            FLAGS.optimizer.adamw_optimizer.weight_decay,
-            dtype=jnp.float32,
-        )
-        if FLAGS.cg_preconditioner == 'gn_jacobi':
-            new_params = jax.tree.map(lambda p, update: p + update, params0, x)
-        else:
-            # Fused update and decoupled decay for the legacy Adam path.
-            new_params = jax.tree_util.tree_map(
-                lambda p, update: p
-                + update
-                - adam_fraction * adam_lr * weight_decay * p,
-                params0,
-                x,
-            )
-
-        # ── Collect metrics ──────────────────────────────────────────
-        metrics = {
-            'linear_model_loss': jnp.float32(0.0),
-            'gradient_norm': residual_norm,
-            'param_norm': global_norm(new_params),
-            'gpu_memory': get_gpu_memory()[0],
-            'learning_rate': adam_lr,
-            'adamw_learning_rate': adam_lr,
-            'adamw_weight_decay': weight_decay,
-            'b_norm': rhs_norm,
-            'relative_residual': relative_residual,
-            'accuracy': jnp.int32(0),
-            'perplexity': jnp.float32(0.0),
-            'adam_step': new_adam_step,
-            'cg_lambda_scheduled': scheduled_lambda,
-            'cg_lambda_effective': interpolation_lambda,
-        }
-        if FLAGS.cg_preconditioner == 'adam_diag':
-            metrics['cg_relative_damping'] = jnp.where(
-                interpolation_lambda > 0.0,
-                (1.0 - interpolation_lambda) /
-                (safe_adam_lr * interpolation_lambda),
-                jnp.asarray(jnp.nan, dtype=jnp.float32))
-
-        metrics.update({
-            'cg_damping_mu': jnp.asarray(FLAGS.cg_damping_mu, dtype=jnp.float32),
-            'cg_gn_jacobi_probes': jnp.int32(
-                FLAGS.cg_gn_jacobi_probes if FLAGS.cg_preconditioner == 'gn_jacobi' else 0),
-            'cg_gn_jacobi_gvp_count': jnp.int32(
-                FLAGS.cg_gn_jacobi_probes if FLAGS.cg_preconditioner == 'gn_jacobi' else 0),
-        })
-
-        if FLAGS.log_gn_quadratic:
-            def measure_candidate():
-                # Measure the rounded, decayed candidate against pure data loss.
-                d = jax.tree.map(lambda p, p0: p - p0, new_params, params0)
-                summary = gn_quadratic_summary(d, b_param, apply_G(d))
-                summary['gn_quad/inner_loss'] = loss0 - summary['gn_quad/loss_improvement']
-                return summary
-
-            diagnostic_metrics = jax.lax.cond(
-                outer_step % FLAGS.log_freq == 0,
-                measure_candidate,
-                lambda: {f'gn_quad/{name}': jnp.float32(jnp.nan) for name in (
-                    'g_dot_d', 'd_G_d', 'loss_improvement', 'inner_loss',
-                    'optimal_scaled_loss_improvement', 'final_relative_residual')},
-            )
-            metrics.update(diagnostic_metrics)
-
-        return (
-            new_params,
-            new_first_moment,
-            new_second_moment,
-            x,              # returned for warm-starting next outer step's CG
-            new_adam_step,
-            rng_generator(),
-            metrics,
-        )
-
     def condition_apply_g(params0, batch, vector, wd):
         """Deterministic full-parameter Gv on the frozen diagnostic batch.
 
@@ -1333,6 +751,8 @@ def main(argv):
         LLaMAConfigurator.get_partition_rules(), train_state_shapes
     )
 
+    mesh = LLaMAConfigurator.get_jax_mesh(FLAGS.mesh_dim)
+    data_shards = int(mesh.shape['dp'] * mesh.shape['fsdp'])
     batch_partition = {
         'input_tokens': PS(('dp', 'fsdp')), 
         'loss_masks': PS(('dp', 'fsdp')),
@@ -1403,6 +823,11 @@ def main(argv):
         )
 
     if FLAGS.optimizer_type == 'cg':
+        train_step_cg = build_train_step_cg(
+            model, FLAGS, data_shards, adamw_lr_schedule,
+            microbatch_groups=microbatch_groups, weighted_microbatch_sum=weighted_microbatch_sum,
+            get_gpu_memory=get_gpu_memory,
+        )
         sharded_train_step_cg = pjit(
             train_step_cg,
             in_shardings=(
@@ -1473,19 +898,7 @@ def main(argv):
                 stderr=sp.DEVNULL, text=True).strip()
         except (OSError, sp.CalledProcessError):
             commit = None
-        solver_keys = (
-            'optimizer_type', 'optimizer', 'inner_loop_iter', 'inner_loop_lr',
-            'inner_sgd_momentum', 'inner_b1', 'inner_b2',
-            'inner_clip_gradient', 'optimizer_wd', 'lr_sched', 'total_steps',
-            'global_warmup', 'inner_loop_warmup', 'end_lr', 'reset_start',
-            'cg_preconditioner', 'cg_damping_mu', 'cg_gn_jacobi_probes',
-            'cg_tol', 'cg_atol', 'cg_maxiter', 'cg_interpolation_lambda',
-            'cg_lambda_batch_denominator', 'cg_lambda_final', 'cg_lambda_ramp_steps',
-            'seed', 'linesearch', 'fixed_step_size', 'ls_range',
-            'armijo_linesearch', 'armijo_beta', 'armijo_init_step')
         solver_config = flags_config_dict.to_dict()
-        if 'inner_loop_wd' in solver_config and FLAGS.optimizer_type == 'cg':
-            solver_keys += ('inner_loop_wd',)
         return dict(
             format_version=update_geometry.FORMAT_VERSION,
             checkpoint_uri=init_checkpoint_path, repository_commit=commit,
@@ -1499,7 +912,7 @@ def main(argv):
                 model_config=llama_config.to_dict(), compute_dtype=FLAGS.dtype,
                 parameter_dtype=FLAGS.param_dtype, cg_n_micro=FLAGS.n_micro,
                 data_shards=data_shards, microbatch_groups=[list(group) for group in groups]),
-            solver={key: solver_config[key] for key in solver_keys},
+            solver=update_geometry.solver_metadata(solver_config, FLAGS.optimizer_type),
             iteration_budget=(FLAGS.cg_maxiter if FLAGS.optimizer_type == 'cg'
                               else FLAGS.inner_loop_iter))
 
@@ -1553,19 +966,11 @@ def main(argv):
             state = dict(params=train_state.params, step=train_state.step,
                          cg_first_moment=cg_first_moment, cg_second_moment=cg_second_moment,
                          cg_x0=cg_x0, cg_adam_step=cg_adam_step, sharded_rng=sharded_rng)
-            def gather_replicated(x):
-                return np.asarray(jax.device_get(x))
-
-            state_gathers = dict(params=cg_param_gathers, step=gather_fns.step,
-                cg_first_moment=cg_param_gathers, cg_second_moment=cg_param_gathers,
-                cg_x0=cg_param_gathers, cg_adam_step=gather_replicated,
-                sharded_rng=gather_replicated)
             if FLAGS.outer_momentum_beta > 0.0:
                 state['outer_prev_update'] = outer_prev_update
-                state_gathers['outer_prev_update'] = cg_param_gathers
             if FLAGS.weight_average:
                 state['ema'] = ema
-                state_gathers['ema'] = cg_param_gathers
+            state_gathers = cg_state_gathers(state, cg_param_gathers, gather_fns.step)
             metadata['state_dtypes'] = {key: str(value.dtype)
                 for key, value in flatten_dict(state).items()}
             metadata['process_timing'] = dict(timing.metrics(),
@@ -1588,14 +993,7 @@ def main(argv):
             # dataset=dataset.get_state_dict(),
             milestone=milestone,
         )
-    
 
-
-    
-
-
-    mesh = LLaMAConfigurator.get_jax_mesh(FLAGS.mesh_dim)
-    data_shards = int(mesh.shape['dp'] * mesh.shape['fsdp'])
     if FLAGS.train_batch_growth_interval > 0:
         if not isinstance(dataset, HuggingfaceDataset):
             raise ValueError("Batch growth requires the raw HuggingfaceDataset loader")
@@ -1658,8 +1056,7 @@ def main(argv):
             if cg_state_path.startswith('gs://'):
                 cg_state_path = load_from_gcs(cg_state_path, os.path.join(FLAGS.tmp_dir, 'cg_resume.msgpack'))
             restored_cg = checkpointer.load_checkpoint(cg_state_path, shard_fns=state_shards)
-            restored_cg = unflatten_dict({key: value.astype(cg_metadata['state_dtypes'][key])
-                for key, value in flatten_dict(restored_cg).items()})
+            restored_cg = restore_cg_dtypes(restored_cg, cg_metadata)
             train_state = train_state.replace(params=restored_cg['params'], step=restored_cg['step'])
             restored_step = int(jax.device_get(restored_cg['step']))
             restored_adam_step = int(jax.device_get(restored_cg['cg_adam_step']))
@@ -1668,27 +1065,13 @@ def main(argv):
             if restored_adam_step != restored_step:
                 raise ValueError('CG Adam step does not match outer step')
 
-        # param_count = sum(x.size for x in jax.tree_leaves(train_state.params))
         param_count, param_count_nonembed = count_params(train_state.params)
         param_count = jax.device_get(param_count)
         param_count_nonembed = jax.device_get(param_count_nonembed)
 
         flags_config_dict['param_count'] = param_count
         flags_config_dict['param_count_nonembed'] = param_count_nonembed
-        # Memory breakdown diagnostic
-        param_mem_gb = param_count * 4 / 1e9  # fp32 = 4 bytes
-        optimizer_mem_gb = param_count * 4 * 2 / 1e9  # muon: ~2x params for momentum
-        hbm_info = jax.local_devices()[0].memory_stats()
-        total_hbm_gb = hbm_info.get("bytes_limit", 0) / 1e9
-        used_hbm_gb = hbm_info.get("bytes_in_use", 0) / 1e9
-        print(f"\n=== Memory Breakdown ===")
-        print(f"  Parameters:          {param_mem_gb:.2f} GB ({param_count/1e6:.1f}M params @ fp32)")
-        print(f"  Optimizer state est: {optimizer_mem_gb:.2f} GB")
-        print(f"  Static total est:    {param_mem_gb + optimizer_mem_gb:.2f} GB")
-        print(f"  HBM used at init:    {used_hbm_gb:.2f} GB / {total_hbm_gb:.2f} GB total")
-        print(f"  HBM for activations: ~{total_hbm_gb - used_hbm_gb:.2f} GB remaining for activations")
-        print(f"  Per-chip batch size: {FLAGS.train_dataset_batch_size // jax.device_count()}")
-        print(f"========================\n")
+        print_memory_breakdown(param_count, FLAGS.train_dataset_batch_size)
 
         progress = resolve_progress(
             FLAGS.log_step_offset, FLAGS.log_token_offset,
@@ -1968,42 +1351,6 @@ def main(argv):
 
 
             # Fetch only the solve batch below; no unused advance of the data cursor.
-        
-            # ------------------------------------------------------------------
-            # Shared line-search helpers for the iterative and CG solvers.
-            # ------------------------------------------------------------------
-            def run_linesearch(base_params, dir, ls_batches, ls_rngs, init_step=None):
-                losses = []
-                step_size = init_step if init_step is not None else FLAGS.armijo_init_step
-                best_loss = float("inf")
-                best_step_size = step_size
-                patience = FLAGS.patience
-                bad = 0
-                while step_size > 1e-6:
-                    updated_params = jax.tree_util.tree_map(
-                        lambda x, y: x + step_size * y, base_params, dir
-                    )
-                    updated_params = apply_outer_decay(base_params, updated_params)
-                    accumulated_loss = 0.0
-                    for batch, subrng in zip(ls_batches, ls_rngs):
-                        loss, _ = microbatched_loss_fn(updated_params, batch, subrng, FLAGS.n_micro)
-                        accumulated_loss += loss
-                    average_loss = float(jax.device_get(accumulated_loss / len(ls_batches)))
-                    print(f"step={step_size:.6f}  loss={average_loss:.6f}")
-                    losses.append((step_size, average_loss))
-                    if average_loss < best_loss:
-                        best_loss = average_loss
-                        best_step_size = step_size
-                        bad = 0
-                    else:
-                        bad += 1
-                    if bad >= patience:
-                        break
-                    step_size *= FLAGS.armijo_beta
-                step_size = best_step_size
-                print(f"Chosen step size: {step_size:.6f}\n")
-                return step_size, losses
-
             def pull_ls_batches_and_baseline(sharded_rng, base_params, dataset):
                 exit_flag = False
                 num_ls_batches = FLAGS.ls_eval_batches if FLAGS.ls_eval_batches > 0 else FLAGS.inner_loop_iter
@@ -2112,7 +1459,9 @@ def main(argv):
                         outer_prev_update,
                     )
 
-                step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                step_size, losses = run_linesearch(
+                    train_state.params, dir, ls_batches, ls_rngs, flags=FLAGS,
+                    microbatched_loss_fn=microbatched_loss_fn, apply_outer_decay=apply_outer_decay)
                 effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
                 print("Step size:", effective_step_size)
 
@@ -2254,7 +1603,9 @@ def main(argv):
                             jax.device_get(update_balance_metrics(dir)),
                             step=step,
                         )
-                    step_size, losses = run_linesearch(train_state.params, dir, ls_batches, ls_rngs)
+                    step_size, losses = run_linesearch(
+                        train_state.params, dir, ls_batches, ls_rngs, flags=FLAGS,
+                        microbatched_loss_fn=microbatched_loss_fn, apply_outer_decay=apply_outer_decay)
 
                     effective_step_size = FLAGS.fixed_step_size if FLAGS.fixed_step_size > 0.0 else step_size
                     print("Step size:", effective_step_size)
@@ -2353,16 +1704,9 @@ def main(argv):
             if do_condition:
                 condition_kwargs = {}
                 if FLAGS.optimizer_type == 'cg':
-                    beta2_correction = 1.0 - FLAGS.optimizer.adamw_optimizer.b2 ** int(
-                        jax.device_get(cg_adam_step))
-                    condition_kwargs = dict(
-                        cg_diagonal=jax.tree.map(
-                            lambda moment: jnp.sqrt(moment / beta2_correction) + 1e-8,
-                            cg_second_moment),
-                        effective_lambda=float(jax.device_get(
-                            cg_metrics['cg_lambda_effective'])),
-                        safe_adam_lr=max(float(jax.device_get(
-                            cg_metrics['adamw_learning_rate'])), 1e-12))
+                    condition_kwargs = cg_condition_kwargs(
+                        FLAGS.optimizer.adamw_optimizer.b2, cg_adam_step,
+                        cg_second_moment, cg_metrics)
                 try:
                     condition_metrics = run_post_update_condition_diagnostics(
                         diagnostics, train_state, condition_batch,

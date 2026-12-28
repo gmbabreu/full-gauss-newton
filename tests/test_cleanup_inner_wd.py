@@ -9,6 +9,7 @@ import numpy as np
 import optax
 import pytest
 
+from EasyLM.gn_diagnostics import gn_quadratic_summary, measure_gn_quadratic
 from EasyLM.jax_utils import CustomTrainState, JaxRNG, global_norm
 from EasyLM.jax_utils import (
     cross_entropy_loss_and_accuracy, cross_entropy_loss_and_accuracy_with_weight_decay,
@@ -58,8 +59,7 @@ def test_penalty_free_gradient_and_loss(micro, mu):
     for name in ('microbatch_groups', 'weighted_microbatch_sum', 'iterative_gn_microbatch'):
         load(name, ns)
     solve = jax.jit(load('train_step_gauss_newton', ns))
-    for name in ('gn_quadratic_summary', 'measure_gn_quadratic'):
-        load(name, ns)
+    ns.update(gn_quadratic_summary=gn_quadratic_summary, measure_gn_quadratic=measure_gn_quadratic)
     measure = jax.jit(load('gn_quadratic_metrics', ns))
     tx = optax.adamw(.01, weight_decay=.001)
     actual = State.create(apply_fn=None, params={'w': p}, tx=tx)
