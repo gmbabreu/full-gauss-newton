@@ -1115,6 +1115,8 @@ def main(argv):
         wandb.define_metric('inner_step', hidden=True)
         wandb.define_metric('inner_relative_residual', step_metric='inner_step', hidden=False)
         wandb.define_metric('inner_quadratic_loss_improvement', step_metric='inner_step')
+        if FLAGS.optimizer_type == 'cg' and FLAGS.cg_preconditioner == 'gn_jacobi' and FLAGS.log_inner_steps:
+            wandb.define_metric('inner_damped_quadratic_loss_improvement', step_metric='inner_step')
         wandb.define_metric('inner_loss', step_metric='inner_step')
         wandb.define_metric('inner_gradient_norm', step_metric='inner_step')
         wandb.define_metric('inner_param_norm', step_metric='inner_step')
@@ -1482,6 +1484,7 @@ def main(argv):
                         train_state.params,
                         dir,
                     )
+                cg_history = cg_metrics.pop('_cg_inner', None)
                 metrics = dict(cg_metrics)
                 if do_accepted_gn:
                     metrics.update(accepted_gn_comparison(
@@ -1811,6 +1814,17 @@ def main(argv):
                         train_state, ema=ema if FLAGS.weight_average else None,
                         milestone=(FLAGS.save_milestone_freq > 0
                                    and (step + 1) % FLAGS.save_milestone_freq == 0))
+                if FLAGS.optimizer_type == 'cg' and cg_history is not None:
+                    loss0, count, history = jax.device_get(cg_history)
+                    for i in range(int(count)):
+                        # As for Adam, loss and residual precede the update, gains follow it.
+                        wandb.log({
+                            'inner_step': step * FLAGS.cg_maxiter + i,
+                            'inner_loss': float(loss0 - history[i, 0]),
+                            'inner_relative_residual': float(history[i, 2]),
+                            'inner_quadratic_loss_improvement': float(history[i + 1, 0]),
+                            'inner_damped_quadratic_loss_improvement': float(history[i + 1, 1]),
+                        }, commit=True)
                 wandb.log(log_metrics, commit=True)
                 console_metrics = {k: v for k, v in log_metrics.items()
                     if not k.startswith('spectrum/')}

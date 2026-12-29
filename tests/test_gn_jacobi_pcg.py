@@ -31,7 +31,7 @@ def flags(**changes):
                 cg_interpolation_lambda=1., cg_lambda_batch_denominator=0.,
                 cg_lambda_final=-1., cg_lambda_ramp_steps=0, condition_log=False,
                 n_micro=3, cg_tol=1e-6, cg_atol=0., cg_maxiter=30,
-                log_gn_quadratic=True, log_freq=1,
+                log_gn_quadratic=True, log_inner_steps=False, log_freq=1,
                 optimizer=NS(adamw_optimizer=NS(b1=0., b2=.9, weight_decay=.2)))
     result.__dict__.update(changes)
     return result
@@ -150,11 +150,35 @@ class TrainerSolveTest(unittest.TestCase):
         expected = gn_jacobi_preconditioner(diagonal, .35)({'w': jnp.ones(2)})
         np.testing.assert_allclose(captured['M'], expected['w'], atol=2e-7)
 
+    def test_jacobi_inner_history(self):
+        warm = {'w': jnp.array([.1, -.2])}
+        result, _ = self.solve(flags(log_inner_steps=True), warm=warm, compiled=True)
+        loss0, count, history = result[-1]['_cg_inner']
+        self.assertEqual(int(count), 2)
+        self.assertAlmostEqual(float(loss0), self.loss0, places=6)
+        A = self.G + .35 * np.eye(2)
+        for i in range(int(count) + 1):
+            if i:
+                ref, _ = self.solve(flags(cg_maxiter=i), warm=warm)
+                self.assertNotIn('_cg_inner', ref[-1])
+                x = np.asarray(ref[3]['w'])
+            else:
+                x = np.asarray(warm['w'])
+            gain = -self.g @ x - .5 * x @ self.G @ x
+            damped = -self.g @ x - .5 * x @ A @ x
+            relative = np.linalg.norm(self.g + A @ x) / np.linalg.norm(self.g)
+            np.testing.assert_allclose(history[i], [gain, damped, relative], atol=2e-6)
+        np.testing.assert_allclose(result[3]['w'], x, atol=2e-6)
+        np.testing.assert_array_equal(result[-2], ref[-2])
+        stopped, _ = self.solve(flags(log_inner_steps=True, log_gn_quadratic=False, cg_atol=10.))
+        self.assertEqual(int(stopped[-1]['_cg_inner'][1]), 0)
+
     def test_legacy_interpolated_adam_system(self):
-        config = flags(cg_preconditioner='adam_diag', cg_damping_mu=0.,
+        config = flags(cg_preconditioner='adam_diag', cg_damping_mu=0., log_inner_steps=True,
                        cg_interpolation_lambda=.6)
         config.optimizer.adamw_optimizer.b1 = .4
         result, captured = self.solve(config, inspect=True)
+        self.assertNotIn('_cg_inner', result[-1])
         self.assertNotIn('estimates', captured)
         self.assertAlmostEqual(float(result[-1]['cg_relative_damping']), .4 / (.03 * .6), places=5)
         m = .4 * np.ones(2) + .6 * self.g

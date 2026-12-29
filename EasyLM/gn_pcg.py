@@ -68,6 +68,50 @@ def validate_cg_flags(flags):
             raise ValueError("cg_lambda_ramp_steps requires cg_lambda_final")
 
 
+def jacobi_cg_with_history(A, b, *, x0, tol, atol, maxiter, M, mu):
+    """PCG for A = G + mu I, b = -g. History includes the warm start."""
+    def dot(u, v):
+        return sum(jnp.vdot(x, y, precision=jax.lax.Precision.HIGHEST)
+                   for x, y in zip(jax.tree.leaves(u), jax.tree.leaves(v)))
+
+    def axpy(x, a, y):
+        return jax.tree.map(lambda u, v: u + a * v, x, y)
+
+    b2 = dot(b, b)
+    limit = jnp.maximum(jnp.square(tol) * b2, jnp.square(atol))
+
+    def record(x, r, p, rho, i, history):
+        # r = b - A x, so the damped decrease is x^T (b + r) / 2.
+        rr = dot(r, r)
+        damped = 0.5 * dot(x, axpy(b, 1, r))
+        gain = damped + 0.5 * mu * dot(x, x)
+        relative = jnp.sqrt(rr) / (jnp.sqrt(b2) + 1e-12)
+        row = jnp.stack((gain, damped, relative))
+        return x, r, p, rho, i, rr, history.at[i].set(row)
+
+    def cond(state):
+        _, _, _, _, i, rr, _ = state
+        return (rr > limit) & (i < maxiter)
+
+    def body(state):
+        x, r, p, rho, i, _, history = state
+        Ap = A(p)
+        alpha = rho / dot(p, Ap)
+        x = axpy(x, alpha, p)
+        r = axpy(r, -alpha, Ap)
+        z = M(r)
+        new_rho = dot(r, z)
+        p = axpy(z, new_rho / rho, p)
+        return record(x, r, p, new_rho, i + 1, history)
+
+    r = jax.tree.map(jnp.subtract, b, A(x0))
+    z = M(r)
+    history = jnp.zeros((maxiter + 1, 3), dtype=b2.dtype)
+    initial = record(x0, r, z, dot(r, z), 0, history)
+    x, _, _, _, count, _, history = jax.lax.while_loop(cond, body, initial)
+    return x, (count, history)
+
+
 def build_train_step_cg(model, FLAGS, data_shards, adamw_lr_schedule, *,
                         microbatch_groups, weighted_microbatch_sum, get_gpu_memory):
     """Bind trainer dependencies before the caller shards the step."""
@@ -251,15 +295,19 @@ def build_train_step_cg(model, FLAGS, data_shards, adamw_lr_schedule, *,
 
         # Solve with the fixed inverse preconditioner selected above. The
         # default uses Adam interpolation; Jacobi uses (G + mu I)x = -g.
-        x, _ = cg(
-            Av,
-            rhs,
+        cg_kwargs = dict(
             x0=cg_x0,
             tol=FLAGS.cg_tol,
             atol=FLAGS.cg_atol,
             maxiter=FLAGS.cg_maxiter,
             M=apply_preconditioner,
         )
+
+        history = None
+        if FLAGS.cg_preconditioner == 'gn_jacobi' and FLAGS.log_inner_steps:
+            x, history = jacobi_cg_with_history(Av, rhs, mu=FLAGS.cg_damping_mu, **cg_kwargs)
+        else:
+            x, _ = cg(Av, rhs, **cg_kwargs)
 
         # Compute residual for logging
         # relative_residual = ||A x - rhs|| / ||rhs||
@@ -327,6 +375,9 @@ def build_train_step_cg(model, FLAGS, data_shards, adamw_lr_schedule, *,
             'cg_gn_jacobi_gvp_count': jnp.int32(
                 FLAGS.cg_gn_jacobi_probes if FLAGS.cg_preconditioner == 'gn_jacobi' else 0),
         })
+
+        if history is not None:
+            metrics['_cg_inner'] = (loss0, *history)
 
         if FLAGS.log_gn_quadratic:
             def measure_candidate():
