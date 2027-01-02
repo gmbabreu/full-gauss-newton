@@ -146,6 +146,7 @@ FLAGS, FLAGS_DEF = mlxu.define_flags_with_default(
     ls_reuse_lag=0,  # 0: fresh data; positive: reuse past solve batches.
     ls_eval_batches=0,  # 0 means: default to inner_loop_iter
     outer_momentum_beta=0.0,
+    gn_grad_ema_beta=0.0,  # Outer gradient EMA for fixed-batch Adam-GN.
     armijo_linesearch=False,
     adaptive_inner_loop=False,
     armijo_alpha=1,
@@ -497,6 +498,27 @@ def get_tpu_metrics():
     return out
 
 
+def validate_gn_grad_ema(config):
+    beta = config.gn_grad_ema_beta
+    if not math.isfinite(beta) or not 0.0 <= beta < 1.0:
+        raise ValueError('gn_grad_ema_beta must be finite and in [0, 1)')
+    if beta and not (config.gauss_newton and config.optimizer_type == 'adamw'
+                     and config.single_batch_inner and not config.adaptive_inner_loop
+                     and not config.linesearch):
+        raise ValueError('gn_grad_ema_beta requires nonadaptive, single-batch Adam-GN without line search')
+
+
+def update_gn_grad_ema(moment, base, beta, step):
+    base = jax.tree.map(lambda g: g.astype(jnp.float32), base)
+    scale = jnp.maximum(1.0, global_norm(base))
+    moment = jax.tree.map(
+        lambda m, g: beta * m + (1.0 - beta) * g / scale, moment, base)
+    bias = -jnp.expm1(step * math.log(beta))
+    corrected = jax.tree.map(lambda m: m / bias, moment)
+    delta = jax.tree.map(lambda m, g: m - g, corrected, base)
+    return moment, delta, global_norm(corrected)
+
+
 def validate_outer_cosine(config):
     if config.outer_cosine_steps == 0:
         return
@@ -566,6 +588,7 @@ def reused_ls_batch(history, current):
 
 def main(argv):
     validate_outer_cosine(FLAGS)
+    validate_gn_grad_ema(FLAGS)
     validate_ls_reuse(FLAGS)
     if FLAGS.n_micro < 0 or FLAGS.cg_n_micro <= 0:
         raise ValueError('n_micro must be nonnegative; cg_n_micro must be positive')
@@ -780,6 +803,7 @@ def main(argv):
     seq_length = dataset.seq_length
     llama_config = LLaMAConfigurator.finalize_config(FLAGS.llama)
     if (FLAGS.log_gn_quadratic or FLAGS.export_update_geometry
+            or FLAGS.gn_grad_ema_beta > 0.0
             or (FLAGS.gauss_newton and FLAGS.optimizer_type != "cg"
                 and FLAGS.n_micro > 1)):
         stochastic = ('embedding_dropout', 'feedforward_dropout',
@@ -787,7 +811,7 @@ def main(argv):
                       'fcm_max_ratio')
         if any(float(getattr(llama_config, name, 0.0)) != 0.0
                for name in stochastic):
-            raise ValueError('GN quadratic logging/update geometry/microbatching requires zero dropout and FCM')
+            raise ValueError('GN quadratic logging/update geometry/microbatching/gradient EMA requires zero dropout and FCM')
     if (FLAGS.condition_log
             and FLAGS.optimizer_type in ('adamw', 'muon', 'sgd')):
         stochastic = ('embedding_dropout', 'feedforward_dropout',
@@ -1063,7 +1087,10 @@ def main(argv):
         return train_state, rng_generator(), metrics
 
 
-    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step):
+    def train_step_gauss_newton(train_state, params0, rng, batch, wd, is_last_step,
+                                grad_ema=None, ema_step=None):
+        # ema_step is positive only at the first inner iteration of a solve.
+        need_base = is_last_step if grad_ema is None else ema_step > 0
         rng_generator = JaxRNG(rng)
         batch = with_sharding_constraint(batch, PS(('dp', 'fsdp')))
 
@@ -1104,20 +1131,27 @@ def main(argv):
             # Single pullback: J0^T (g0 + H0 v)
             jt_fn = linear_transpose(jvp_fn, params0) # primals just for shape/dtype
             (grad_params,) = jt_fn(jax.tree_util.tree_map(lambda a, b: a + b, g0, Hv))
-            b_norm = jax.lax.cond(
-                is_last_step,
-                lambda: global_norm(jt_fn(g0)[0]),
-                lambda: jnp.float32(0.0),
-            )
+            if grad_ema is None:
+                base = None
+                b_norm = jax.lax.cond(
+                    is_last_step,
+                    lambda: global_norm(jt_fn(g0)[0]),
+                    lambda: jnp.float32(0.0),
+                )
+            else:
+                base = jax.lax.cond(
+                    need_base, lambda: jt_fn(g0)[0],
+                    lambda: jax.tree.map(jnp.zeros_like, params0))
+                b_norm = jnp.float32(0.0)
 
             # quadratic loss on linear model
             loss = scalar_loss_on_logits(logits0) + jnp.sum(g0 * v) + 0.5 * jnp.sum(v * Hv)
 
 
-            return (loss, 0), (grad_params, b_norm)
+            return (loss, 0), (grad_params, b_norm, base)
 
         if FLAGS.n_micro == 1:
-            (loss, accuracy), (grads, b_norm) = value_and_gradient(params0, train_state.params, is_last_step)
+            (loss, accuracy), (grads, b_norm, base) = value_and_gradient(params0, train_state.params, is_last_step)
         else:
             model_rngs = rng_generator(LLaMAConfigurator.rng_keys())
             _, groups = microbatch_groups(
@@ -1130,9 +1164,19 @@ def main(argv):
                 lambda z, mb: cross_entropy_loss_and_accuracy_with_weight_decay(
                     z, mb['target_tokens'], train_state.params, params0,
                     mb['loss_masks'], weight_decay=wd)[0],
-                is_last_step)
+                need_base)
             accuracy = 0
-            b_norm = global_norm(base)
+            b_norm = global_norm(base) if grad_ema is None else jnp.float32(0.0)
+
+        if grad_ema is not None:
+            grad_ema = jax.lax.cond(
+                ema_step > 0,
+                lambda: update_gn_grad_ema(grad_ema[0], base, FLAGS.gn_grad_ema_beta, ema_step),
+                lambda: grad_ema)
+            _, delta, b_norm = grad_ema
+            grads = jax.tree.map(lambda g, c: g + c, grads, delta)
+            displacement = jax.tree.map(lambda p, p0: p - p0, train_state.params, params0)
+            loss += tree_dot(delta, displacement)
 
         if FLAGS.gn_damping_mu != 0.0:
             grads = jax.tree.map(
@@ -1157,6 +1201,8 @@ def main(argv):
             param_norm=global_norm(train_state.params),
             gpu_memory=get_gpu_memory()[0],
         )
+        if grad_ema is not None:
+            return train_state, rng_generator(), metrics, grad_ema
         return train_state, rng_generator(), metrics
 
 
@@ -1580,10 +1626,16 @@ def main(argv):
     )
 
     if FLAGS.gauss_newton and FLAGS.optimizer_type != 'cg':
+        inputs = (train_state_partition, train_state_partition.params, PS(), batch_partition, PS(), PS())
+        outputs = (train_state_partition, PS(), PS())
+        if FLAGS.gn_grad_ema_beta > 0.0:
+            ema_partition = (train_state_partition.params, train_state_partition.params, PS())
+            inputs += (ema_partition, PS())
+            outputs += (ema_partition,)
         sharded_train_step = pjit(
             train_step_gauss_newton,
-            in_shardings=(train_state_partition, train_state_partition.params, PS(), batch_partition, PS(), PS()),
-            out_shardings=(train_state_partition, PS(), PS()),
+            in_shardings=inputs,
+            out_shardings=outputs,
             # donate_argnums=(0, 1),
         )
     elif not FLAGS.gauss_newton:
@@ -1973,6 +2025,10 @@ def main(argv):
 
 
         inner_state = create_trainstate_from_params(train_state.params)
+        if FLAGS.gn_grad_ema_beta > 0.0:
+            zero = jax.tree.map(lambda p: jnp.zeros_like(p, dtype=jnp.float32), train_state.params)
+            grad_ema = (zero, zero, jnp.float32(0.0))
+            del zero
         dataset_object = dataset
         dataset = iter(dataset_object)
         ls_history = deque(maxlen=FLAGS.ls_reuse_lag or 1)
@@ -2508,9 +2564,15 @@ def main(argv):
                     )
                     if log_inner_quadratic or (do_gn_quadratic and (i + 1) == FLAGS.inner_loop_iter):
                         gn_quadratic_rng = sharded_rng
-                    inner_state, sharded_rng, metrics = sharded_train_step(
-                        inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd, is_last_step
-                    )
+                    if FLAGS.gn_grad_ema_beta > 0.0:
+                        inner_state, sharded_rng, metrics, grad_ema = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch,
+                            FLAGS.inner_loop_wd, is_last_step, grad_ema,
+                            jnp.int32(step - start_step + 1 if i == 0 else 0))
+                    else:
+                        inner_state, sharded_rng, metrics = sharded_train_step(
+                            inner_state, train_state.params, sharded_rng, batch, FLAGS.inner_loop_wd, is_last_step
+                        )
                     if (i + 1) == 1 or (i + 1) % 100 == 0 or (i + 1) == FLAGS.inner_loop_iter:
                         print(f"  inner step {i+1}/{FLAGS.inner_loop_iter} done", flush=True)
                     if log_inner_quadratic:
